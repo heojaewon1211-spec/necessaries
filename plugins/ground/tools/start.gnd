@@ -1,0 +1,27 @@
+# SessionStart hook: remember which uncommitted lines were already here, so they can be told apart later.
+use "trail.gnd"
+
+fn is_secret(path)
+  example is_secret(".env.local") is true
+  example is_secret("keys/id_rsa") is true
+  example is_secret("src/env.py") is false
+  return path matches '(^|/)(\.env[^/]*|id_[a-z0-9]+|[^/]*\.(pem|key|p12|pfx|keystore)|[^/]*(credential|secret)[^/]*)$'
+end is_secret
+
+fn main() effect
+  let hook = json_parse(stdin()) ?? {}
+  let where = path_join(state_dir(hook.session_id ?? session_id()), "start.json")
+  if exists(where) or (run(["git", "rev-parse", "--git-dir"]) ?? {code: 1}).code != 0
+    exit(0)
+  end if
+  let dir = root()
+  let kept = {}
+  for file, rows in session_additions("HEAD", dir)
+    if len(kept) < 300 and not is_generated(file)
+      kept[file] = if is_secret(file) then [] else (map(rows, r -> r.text) |> slice(0, 5000))
+    end if
+  end for
+  write(where, json_text({root: dir, at: now(), files: kept}))
+end main
+
+main()

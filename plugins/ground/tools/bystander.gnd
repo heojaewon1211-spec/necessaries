@@ -1,0 +1,66 @@
+# Files that differ from HEAD although Claude never named them, and the command that was running when they changed.
+use "trail.gnd"
+
+fn status_paths(raw)
+  example status_paths(" M a.py\0?? b c.txt\0R  new\0old\0") is ["a.py", "b c.txt", "new"]
+  let out = []
+  var skip = false
+  for item in split(raw, "\0")
+    if skip
+      skip = false
+    elif len(item) > 3
+      push(out, slice(item, 3))
+      skip = slice(item, 0, 1) in ["R", "C"]
+    end if
+  end for
+  return out
+end status_paths
+
+fn during(when, cs)
+  example during(15, [{from: 10, to: 20, command: "npm i"}]) is "npm i"
+  example during(25, [{from: 10, to: 20, command: "npm i"}]) is ""
+  for c in cs
+    if c.from - 1 <= when and when <= c.to + 1
+      return c.command
+    end if
+  end for
+  return ""
+end during
+
+fn main() effect
+  let dir = root()
+  let cs = calls(events())
+  let edited = map(filter(cs, c -> target_of(c) != ""), c -> target_of(c))
+  let commands = filter(cs, c -> command_of(c) != "")
+  let windows = commands |> filter(c -> c.finished) |> map(c -> {from: seconds(c.at) ?? 0, to: seconds(c.done) ?? 0, command: command_of(c)})
+  let before = keys((json_parse(read(path_join(state_dir(session_id()), "start.json")))).files) ?? []
+  let named = []
+  let unknown = []
+  let yours = []
+  let changed = status_paths(git(["status", "--porcelain", "-z", "--untracked-files=all"], dir))
+  for path in changed
+    let full = path_join(dir, path)
+    if full in edited or absolute(full) in edited
+      continue
+    end if
+    if path in before
+      push(yours, "  {path}")
+    elif any(commands, c -> basename(path) in command_of(c))
+      push(named, "  {path}")
+    else
+      let cause = during(mtime(full) ?? 0, windows)
+      push(unknown, "  {path}  <- " + (if cause == "" then "changed outside any command (the user, an editor, or a background process)" else "changed during: {clip(cause, 90)}"))
+    end if
+  end for
+  show "{len(changed)} changed file(s): {len(changed) - len(named) - len(unknown) - len(yours)} edited, {len(named)} named in a command, {len(yours)} already changed before the session, {len(unknown)} NOT ACCOUNTED FOR"
+  if len(unknown) > 0
+    show "\nNOT ACCOUNTED FOR:"
+    show unknown upto 60
+  end if
+  if len(yours) > 0
+    show "\nChanged before the session began:"
+    show yours upto 20
+  end if
+end main
+
+main()

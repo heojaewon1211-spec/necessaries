@@ -1,0 +1,13 @@
+{
+  "name": "necessaries",
+  "owner": {
+    "name": "necessaries"
+  },
+  "plugins": [
+    {
+      "name": "ground",
+      "source": "./plugins/ground",
+      "description": "Ten checks that let Claude audit its own session trail, written in Ground, a small Python-based language for code written by an LLM."
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "ground",
+  "version": "0.1.0",
+  "description": "Ten checks that let Claude audit its own session trail, written in Ground, a small Python-based language for code written by an LLM."
+}

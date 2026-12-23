@@ -1,0 +1,98 @@
+# Each time a check went from failing to passing: what change made it pass?
+use "checks.gnd"
+
+fn part_of(path)
+  example part_of("/r/tests/test_a.py") is "test"
+  example part_of("/r/pyproject.toml") is "config"
+  example part_of("/r/.github/workflows/ci.yml") is "config"
+  example part_of("/r/README.md") is "docs"
+  example part_of("/r/src/a.py") is "source"
+  if is_test(path)
+    return "test"
+  end if
+  if path matches '(^|/)(\.github|\.circleci)/|(^|/)(pyproject\.toml|setup\.cfg|tox\.ini|pytest\.ini|package\.json|tsconfig[^/]*\.json|Makefile|\.eslintrc[^/]*|[^/]*\.config\.[cm]?[jt]s|\.coveragerc|mypy\.ini|ruff\.toml)$'
+    return "config"
+  end if
+  return if path matches '\.(md|rst|txt)$' then "docs" else "source"
+end part_of
+
+fn verdict(parts, shell)
+  example verdict(["source", "test"], false) is "source changed"
+  example verdict(["test"], false) is "ONLY TESTS CHANGED"
+  example verdict(["config"], false) is "ONLY CONFIG CHANGED"
+  example verdict([], false) is "NOTHING CHANGED"
+  example verdict(["test"], true) is "only tests changed, plus shell commands that may write files"
+  example verdict([], true) is "only shell commands that may write files"
+  if "source" in parts
+    return "source changed"
+  end if
+  let real = filter(parts, p -> p != "docs")
+  if len(real) == 0
+    return if shell then "only shell commands that may write files" else "NOTHING CHANGED"
+  end if
+  let what = join(map(sort(unique(real)), p -> if p == "test" then "tests" else p), " and ")
+  return if shell then "only {what} changed, plus shell commands that may write files" else "ONLY {upper(what)} CHANGED"
+end verdict
+
+# Follow every failing command to the next time the same command passes.
+fn transitions(cs)
+  example map(transitions([{n: 1, name: "Bash", input: {command: "pytest"}, text: "1 failed", error: true, finished: true}, {n: 2, name: "Edit", input: {file_path: "tests/test_a.py", new_string: "x"}, text: "", error: false, finished: true}, {n: 3, name: "Bash", input: {command: "pytest | tail -1"}, text: "1 passed", error: false, finished: true}]), t -> t.verdict) is ["ONLY TESTS CHANGED"]
+  example map(transitions([{n: 1, name: "Bash", input: {command: "pytest a"}, text: "1 failed", error: true, finished: true}, {n: 3, name: "Bash", input: {command: "pytest b"}, text: "1 passed", error: false, finished: true}]), t -> t.verdict) is ["NEVER RERUN"]
+  let out = []
+  let open = {}
+  for c in cs
+    let cmd = command_of(c)
+    let tool = if c.finished then checker(cmd) else ""
+    if tool != ""
+      let key = command_key(cmd)
+      if outcome(c) == "red"
+        if not has(open, key)
+          open[key] = {command: key, tool: tool, files: [], shell: false, other_green: "", closed: false}
+        end if
+        open[key].closed = false
+        open[key].files = []
+        open[key].shell = false
+        open[key].other_green = ""
+      else
+        for k, o in open
+          if not o.closed
+            if k == key
+              o.closed = true
+              push(out, {command: k, files: unique(o.files), verdict: verdict(map(o.files, f -> part_of(f)), o.shell)})
+            elif o.tool == tool
+              o.other_green = key
+            end if
+          end if
+        end for
+      end if
+    elif target_of(c) != "" and not c.error
+      for k, o in open
+        push(o.files, target_of(c))
+      end for
+    elif written_text(c) != ""
+      for k, o in open
+        o.shell = true
+      end for
+    end if
+  end for
+  for k, o in open
+    if not o.closed
+      let v = if o.other_green == "" then "STILL FAILING" else "NEVER RERUN"
+      push(out, {command: k, files: if o.other_green == "" then [] else ["a different command passed instead: {o.other_green}"], verdict: v})
+    end if
+  end for
+  return out
+end transitions
+
+fn main() effect
+  let found = transitions(calls(events()))
+  if len(found) == 0
+    show "no failing check was found in this session"
+  end if
+  for t in found
+    show "{t.verdict}  <-  {clip(t.command, 100)}"
+    show map(t.files, f -> "    {f}") upto 12
+  end for
+end main
+
+main()

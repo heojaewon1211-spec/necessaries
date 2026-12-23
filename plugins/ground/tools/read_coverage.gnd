@@ -1,0 +1,80 @@
+# Which lines of a file has Claude actually seen, in their current form? Usage: [FILE...] (default: changed files)
+use "trail.gnd"
+
+# Tool output prefixes lines with numbers ("  12\t", "12→") or grep places ("a.py:12:").
+fn bare(row)
+  example bare("   12\tfoo") is "foo"
+  example bare("a/b.py:12:  foo") is "foo"
+  example bare("12-  foo") is "foo"
+  example bare("  foo ") is "foo"
+  return trim(sub('^\s*(?:[^\s:]+[:-])?\d+(?:[\t→:|-]|\s*→)', "", row))
+end bare
+
+# Short lines such as "}" prove nothing by themselves, so they follow the line above them.
+fn coverage(rows, seen)
+  example coverage(["def f():", "  x = compute()", "", "def g():"], {"def f():": true, "x = compute()": true}) is [true, true, true, false]
+  example coverage(["}", "long line here"], {}) is [false, false]
+  let out = []
+  var last = false
+  for r in rows
+    let t = trim(r)
+    if len(t) >= 4
+      last = has(seen, t)
+    end if
+    push(out, last)
+  end for
+  return out
+end coverage
+
+fn gaps(marks)
+  example gaps([true, false, false, true, false]) is [[2, 3], [5, 5]]
+  example gaps([true]) is []
+  let out = []
+  for i, m in marks
+    if not m
+      if len(out) > 0 and out[-1][1] == i
+        out[-1][1] = i + 1
+      else
+        push(out, [i + 1, i + 1])
+      end if
+    end if
+  end for
+  return out
+end gaps
+
+fn main() effect
+  let dir = root()
+  let argv = args()
+  let changed = if len(argv) > 0 then argv else (keys(session_additions("HEAD", dir)) |> filter(p -> not is_generated(p)) |> map(p -> path_join(dir, p)))
+  require len(changed) > 0, "no files given and nothing has changed since HEAD"
+  let seen = {}
+  for c in calls(events())
+    let shown = if c.name in WRITERS then written_text(c) else c.text
+    for r in lines(shown)
+      seen[trim(r)] = true
+      seen[bare(r)] = true
+    end for
+    if c.name == "Bash"
+      for r in lines(written_text(c))
+        seen[trim(r)] = true
+      end for
+    end if
+  end for
+  for path in changed
+    let body = try read(path)
+    if not body.ok
+      show "{path}: {body.reason}"
+      continue
+    end if
+    let rows = lines(body.value)
+    let marks = coverage(rows, seen)
+    let n = len(filter(marks, m -> m))
+    let pct = if len(rows) == 0 then 100 else round(100 * n / len(rows))
+    show "{pct}% seen  {n}/{len(rows)} lines  {path}"
+    for g in gaps(marks)
+      show "    never seen: {g[0]}-{g[1]}  {clip(join(slice(rows, g[0] - 1, g[1]), " ") , 70)}"
+    end for
+  end for
+end main
+
+main()

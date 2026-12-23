@@ -1,0 +1,121 @@
+# PostToolUse hook: misleading output, edits that go in circles, and broken assumptions.
+use "checks.gnd"
+use "tripwires.gnd"
+
+# The stages of the last pipeline in a command.
+fn last_pipeline(cmd)
+  example last_pipeline("cd a && grep x . | head -5") is ["grep x .", "head -5"]
+  example last_pipeline("a || b") is ["b"]
+  let parts = split(sub('&&|\|\||[;\n]', "\0", trim(masked(cmd))), "\0")
+  return split(replace(parts[-1], "|&", "|"), "|") |> map(p -> trim(p))
+end last_pipeline
+
+# Ways in which a successful-looking result says less than it seems to.
+fn misleading(cmd, out)
+  example len(misleading("pytest -q | tail -3", "some text")) is 1
+  example misleading("pytest -q | tail -3", "3 passed") is []
+  example misleading("set -o pipefail; pytest | tail -3", "x") is []
+  example len(misleading("grep -rn foo src | head -2", "a\nb")) is 1
+  example misleading("grep -rn foo src | head -20", "a\nb") is []
+  example misleading("cat a.txt | head -2", "a\nb") is []
+  example len(misleading("ls /x 2>/dev/null", "")) is 1
+  example misleading("rm x 2>/dev/null; echo ok", "ok") is []
+  example misleading("echo 'pytest | tail'", "pytest | tail") is []
+  let notes = []
+  let stages = last_pipeline(cmd)
+  let last = stages[-1]
+  let tool = checker(stages[0])
+  if len(stages) > 1 and tool != "" and "pipefail" not in cmd and not says_passed(out)
+    push(notes, "The success status here belongs to `{clip(last, 40)}`, not to `{tool}`: a failure of `{tool}` would look the same. The output has no clear pass line either. Rerun with `set -o pipefail` before treating this as passing.")
+  end if
+  if len(stages) > 1 and last matches '^head\b' and stages[0] matches '^(git\s+(grep|log|ls-files|diff)|grep|rg|find|fd|ls)\b'
+    let n = number((find('-n?\s*(\d+)', last)).groups[0]) ?? 10
+    if len(lines(out)) == n
+      push(notes, "`{clip(last, 40)}` returned exactly {n} lines, so the search was cut off and there may be more matches. Do not conclude that these are all of them.")
+    end if
+  end if
+  if trim(out) == "" and masked(cmd) matches '2>\s*/dev/null|&>\s*/dev/null'
+    push(notes, "The output is empty and errors were sent to /dev/null, so \"nothing found\" and \"the command failed\" look the same here. Rerun without 2>/dev/null before relying on it.")
+  end if
+  return notes
+end misleading
+
+# States are content hashes in the order the file went through them.
+fn circles(states)
+  example circles(["a", "b", "a"]) is 0
+  example circles(["a", "b", "a", "b"]) is 2
+  example circles(["a", "b", "c"]) is 0
+  example circles(["a", "b", "a", "b", "c"]) is 0
+  let now_ = states[-1]
+  let earlier = slice(states, 0, -1)
+  var returns = 0
+  for i in range(1, len(states))
+    if states[i] in slice(states, 0, i)
+      returns = returns + 1
+    end if
+  end for
+  return if now_ in earlier and returns >= 2 then returns else 0
+end circles
+
+fn watch_edits(hook) effect
+  let path = hook.tool_input.file_path ?? ""
+  let after = try read(path)
+  if path == "" or not after.ok
+    return []
+  end if
+  let store = path_join(state_dir(hook.session_id), "edits-{hash(path)}.json")
+  let before = hook.tool_response.originalFile ?? none
+  let states = json_parse(read(store)) ?? (if kind(before) == "text" then [hash(before)] else [])
+  let h = hash(after.value)
+  if len(states) == 0 or states[-1] != h
+    push(states, h)
+    write(store, json_text(slice(states, -200)))
+    let n = circles(states)
+    if n > 0
+      return ["{path} is byte for byte back in a state it already had this session ({n} returns so far). The edits in between cancel out, so another swap between the same versions will not help. Name what each version fails on, then look for a third option."]
+    end if
+  end if
+  return []
+end watch_edits
+
+fn watch_wires() effect
+  let dir = root()
+  let wires = load_wires(dir)
+  let notes = []
+  var changed = false
+  for w in wires
+    let wrong = test_wire(w, dir)
+    if (wrong != "") != w.tripped
+      w.tripped = wrong != ""
+      changed = true
+      if wrong != ""
+        push(notes, "An assumption recorded earlier no longer holds: \"{w.says}\" ({wrong}). Revisit what was built on it.")
+      end if
+    end if
+  end for
+  if changed
+    write(wires_path(dir), json_text(wires))
+  end if
+  return notes
+end watch_wires
+
+fn main() effect
+  let hook = json_parse(stdin())
+  var notes = []
+  if hook.tool_name == "Bash"
+    let r = hook.tool_response
+    let out = if kind(r) == "map" then text(r.stdout ?? "") + text(r.stderr ?? "") else text(r)
+    let running = if kind(r) == "map" then has(r, "backgroundTaskId") else false
+    if not running
+      notes = misleading(hook.tool_input.command, out)
+    end if
+  else
+    notes = watch_edits(hook)
+  end if
+  notes = notes + watch_wires()
+  if len(notes) > 0
+    show json_text({hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: join(map(notes, n -> "[ground] {n}"), "\n")}})
+  end if
+end main
+
+main()

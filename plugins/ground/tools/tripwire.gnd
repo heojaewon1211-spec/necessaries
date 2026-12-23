@@ -1,0 +1,42 @@
+# add "ASSUMPTION" contains|lacks FILE REGEX | add "ASSUMPTION" same|exists|missing FILE | list | drop N
+use "tripwires.gnd"
+
+fn main() effect
+  let argv = args()
+  let dir = root()
+  let wires = load_wires(dir)
+  let verb = argv[0] ?? "list"
+  if verb == "add"
+    let form = argv[2] ?? ""
+    require form in FORMS, "write: add \"ASSUMPTION\" contains|lacks FILE REGEX, or add \"ASSUMPTION\" same|exists|missing FILE"
+    let file = argv[3] ?? ""
+    require file != "", "name the file the assumption is about"
+    let wire = {says: argv[1], form: form, file: file, tripped: false}
+    if form in ["contains", "lacks"]
+      wire.pattern = argv[4]
+    elif form == "same"
+      wire.hash = hash(read(path_join(dir, file)))
+    end if
+    let wrong = test_wire(wire, dir)
+    require wrong == "", "not added, the assumption is false already: {wrong}"
+    write(wires_path(dir), json_text(wires + [wire]))
+    show "holds now, and will be checked after every change: {wire.says}"
+  elif verb == "drop"
+    let n = number(argv[1])
+    require n >= 1 and n <= len(wires), "there is no tripwire {n}"
+    write(wires_path(dir), json_text(slice(wires, 0, n - 1) + slice(wires, n)))
+    show "dropped: {wires[n - 1].says}"
+  elif verb == "list"
+    if len(wires) == 0
+      show "no tripwires in this project"
+    end if
+    for i, w in wires
+      let wrong = test_wire(w, dir)
+      show "{i + 1}. " + (if wrong == "" then "holds   " else "BROKEN  ") + w.says + (if wrong == "" then "" else "  ({wrong})")
+    end for
+  else
+    require false, "unknown command `{verb}`: use add, list or drop"
+  end if
+end main
+
+main()

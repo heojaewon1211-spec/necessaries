@@ -1,0 +1,53 @@
+# Uncommitted lines the user had before the session: are they still there?
+use "trail.gnd"
+
+# Lines of `had` missing from `rows`, respecting how often each occurs.
+fn missing(had, rows)
+  example missing(["a = 1", "b = 2"], ["a = 1"]) is ["b = 2"]
+  example missing(["x = 1", "x = 1"], ["  x = 1"]) is ["x = 1"]
+  example missing(["", "}"], []) is []
+  let left = {}
+  for r in rows
+    left[trim(r)] = (left[trim(r)] ?? 0) + 1
+  end for
+  let out = []
+  for h in had
+    let t = trim(h)
+    if len(t) >= 3
+      if (left[t] ?? 0) > 0
+        left[t] = left[t] - 1
+      else
+        push(out, h)
+      end if
+    end if
+  end for
+  return out
+end missing
+
+fn main() effect
+  let snap = try json_parse(read(path_join(state_dir(session_id()), "start.json")))
+  if not snap.ok
+    show "no snapshot from the start of this session (the plugin was not active then), so this cannot be answered"
+    exit(1)
+  end if
+  let dir = snap.value.root
+  let now_there = {}
+  for file, rows in session_additions("HEAD", dir)
+    for r in rows
+      now_there[trim(r.text)] = file
+    end for
+  end for
+  var lost = 0
+  for file, had in snap.value.files
+    let full = path_join(dir, file)
+    let gone = missing(had, lines(read(full) ?? ""))
+    if len(gone) > 0
+      lost = lost + 1
+      show "{file}: {len(gone)} of {len(had)} uncommitted line(s) from before the session are gone" + (if exists(full) then "" else " (the file was deleted)")
+      show map(gone, g -> "    - {g}" + (if has(now_there, trim(g)) then "   (now in {now_there[trim(g)]})" else "")) upto 60
+    end if
+  end for
+  show "{len(snap.value.files)} file(s) had uncommitted work at the start; {lost} lost lines"
+end main
+
+main()

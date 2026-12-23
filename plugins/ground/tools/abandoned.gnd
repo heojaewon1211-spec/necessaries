@@ -1,0 +1,64 @@
+# Code Claude wrote this session that is no longer there, and the failure seen before it was removed.
+use "checks.gnd"
+
+fn solid(s)
+  example solid("a\n  value = 1\n}\nreturn value") is ["value = 1", "return value"]
+  return lines(s) |> map(r -> trim(r)) |> filter(r -> len(r) >= 6)
+end solid
+
+fn error_line(out)
+  example error_line("x\nE   ValueError: bad\ny") is "E ValueError: bad"
+  example error_line("Exit code 1\nboom") is "boom"
+  for r in lines(out)
+    if r matches '\b\w*(Error|Exception)\b|^E  |\berror\b|FAIL|not found|denied'
+      return clip(r, 140)
+    end if
+  end for
+  let rest = filter(lines(out), r -> trim(r) != "" and not starts(r, "Exit code"))
+  return clip(rest[-1] ?? "", 140)
+end error_line
+
+# The first later edit that takes out one of these lines, and the last failure before that edit.
+fn removal(gone, after, cs, path)
+  example removal(["aaaaaa"], 1, [{n: 1, name: "Bash", input: {command: "pytest"}, text: "KeyError: 1", error: true}, {n: 2, name: "Edit", input: {file_path: "f", old_string: "aaaaaa"}, text: "", error: false}], "f") is "KeyError: 1"
+  example removal(["aaaaaa"], 1, [], "f") is ""
+  var last = ""
+  for c in cs
+    if c.n >= after
+      if target_of(c) == path and c.n > after and (c.name == "Write" or any(gone, g -> g in text(c.input.old_string ?? "")))
+        return last
+      end if
+      if c.name == "Bash" and outcome(c) == "red"
+        last = error_line(c.text)
+      end if
+    end if
+  end for
+  return last
+end removal
+
+fn main() effect
+  let cs = calls(events())
+  var n = 0
+  for c in cs
+    let path = target_of(c)
+    if path != "" and not c.error
+      let wrote = unique(solid(written_text(c)))
+      let had = solid(text(c.input.old_string ?? ""))
+      let fresh = filter(wrote, w -> w not in had)
+      let there = solid(read(path) ?? "")
+      let gone = filter(fresh, w -> w not in there)
+      if len(gone) >= 2 and len(gone) * 2 >= len(fresh)
+        n = n + 1
+        show "{n}. {path}: {len(gone)} of {len(fresh)} new lines were taken out again"
+        show map(gone, g -> "     {clip(g, 110)}") upto 5
+        let why = removal(gone, c.n, cs, path)
+        show if why == "" then "     no failure was seen before the removal" else "     failure before the removal: {why}"
+      end if
+    end if
+  end for
+  if n == 0
+    show "nothing Claude wrote this session has been taken out again"
+  end if
+end main
+
+main()

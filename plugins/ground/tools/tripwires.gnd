@@ -1,0 +1,44 @@
+# Assumptions stored as checks that need no command to run, so a hook can repeat them after every change.
+use "trail.gnd"
+
+let FORMS = ["contains", "lacks", "same", "exists", "missing"]
+
+fn wires_path(dir) effect
+  return path_join(state_dir("project-{hash(dir)}"), "tripwires.json")
+end wires_path
+
+fn load_wires(dir) effect
+  return json_parse(read(wires_path(dir))) ?? []
+end load_wires
+
+# "" when the assumption holds, otherwise what is different now.
+fn broken(wire, there, body)
+  example broken({form: "contains", file: "a", pattern: 'port = \d+'}, true, "port = 1") is ""
+  example broken({form: "contains", file: "a", pattern: "x"}, true, "y") is "a no longer contains /x/"
+  example broken({form: "contains", file: "a", pattern: "x"}, false, "") is "a no longer exists"
+  example broken({form: "lacks", file: "a", pattern: "x"}, true, "x") is "a now contains /x/"
+  example broken({form: "missing", file: "a"}, true, "") is "a exists now"
+  example broken({form: "same", file: "a", hash: "0"}, true, "x") is "a has changed"
+  let f = wire.file
+  if wire.form == "missing"
+    return if there then "{f} exists now" else ""
+  end if
+  if wire.form == "lacks"
+    return if body matches wire.pattern then "{f} now contains /{wire.pattern}/" else ""
+  end if
+  if not there
+    return "{f} no longer exists"
+  end if
+  if wire.form == "contains"
+    return if body matches wire.pattern then "" else "{f} no longer contains /{wire.pattern}/"
+  end if
+  if wire.form == "same"
+    return if hash(body) == wire.hash then "" else "{f} has changed"
+  end if
+  return ""
+end broken
+
+fn test_wire(wire, dir) effect
+  let full = path_join(dir, wire.file)
+  return broken(wire, exists(full), read(full) ?? "")
+end test_wire
