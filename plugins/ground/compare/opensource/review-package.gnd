@@ -1,0 +1,21 @@
+# From superpowers review-package: everything a reviewer needs in one file.
+require len(args()) == 3, "usage: review-package BASE HEAD OUTFILE"
+let base = args()[0]
+let head = args()[1]
+let out = args()[2]
+let span = "{base}..{head}"
+
+fn git(words) effect
+  return trim(run(["git"] + words).out)
+end git
+
+for name in [base, head]
+  git(["rev-parse", "--verify", "--quiet", name + "^\{commit\}"])
+end for
+git(["merge-base", "--is-ancestor", base, head])
+let commits = git(["rev-list", "--count", span]) as int
+require commits > 0, "empty commit range: {span}"
+
+let body = "# Review package: {span}\n\n## Commits\n{git(["log", "--format=medium", span])}\n\n## Files changed\n{run(["git", "diff", "--stat", span]).out}\n## Diff\n{run(["git", "diff", "-U10", span]).out}"
+write(out, body)
+show "wrote {out}: {commits} commit(s), {size(out)} bytes"

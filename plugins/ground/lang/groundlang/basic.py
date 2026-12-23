@@ -45,5 +45,14 @@ class Problem(Exception):
 
     def __init__(self, code, message, line=None, fix=None, file=None):
         super().__init__(message)
-        self.code, self.message, self.line, self.fix, self.file = code, message, line, fix, file
+        self.code, self.words, self.line, self.help, self.file = code, message, line, fix, file
         self.values = None
+
+    # Both may be functions: most failures are handled by `??`, and then nobody reads what they say.
+    @property
+    def message(self):
+        return self.words() if callable(self.words) else self.words
+
+    @property
+    def fix(self):
+        return self.help() if callable(self.help) else self.help

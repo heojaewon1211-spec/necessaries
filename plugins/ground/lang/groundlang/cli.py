@@ -21,6 +21,7 @@ HELP = """Ground {v}, a language for code written by an AI
   ground test FILE...        run the examples         --strong  also find examples that prove too little
   ground fmt FILE...         fix indentation          --check   only report, change nothing
   ground -c 'CODE'           run a piece of code
+  ground python FILE         show the program as Python    ground python FILE OUT.py   a file that runs with Python alone
   ground needs FILE          list the files, programs and Python functions it would use
   ground learn               small exercises for beginners
   ground repl                try things line by line
@@ -501,7 +502,7 @@ def main(argv=None):
             print(__version__)
             return 0
         if verb == "guide":
-            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDE.md"), encoding="utf-8") as f:
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDE.md" if argv[:1] == ["all"] else "SHORT.md"), encoding="utf-8") as f:
                 print(f.read().rstrip())
             return 0
         if verb == "learn":
@@ -520,7 +521,7 @@ def main(argv=None):
         if verb.endswith(".gnd"):  # `ground file.gnd` means run
             argv.insert(0, verb)
             verb = "run"
-        flags = {"run": ["--allow-", "--strict", "--json", "--reference"], "check": ["--json"], "test": ["--allow-", "--strong", "--json"], "needs": ["--json"], "fmt": ["--check"]}
+        flags = {"run": ["--allow-", "--strict", "--json", "--reference"], "check": ["--json"], "test": ["--allow-", "--strong", "--json"], "needs": ["--json"], "python": [], "fmt": ["--check"]}
         if verb not in flags:
             raise Stop([Problem("option", f"unknown command {verb}", None, "see `ground help`")])
         argv[:0] = early
@@ -533,6 +534,10 @@ def main(argv=None):
             unit = prepare(path)
             needed = permit.needs(unit)
             return execute(permitted(unit, needed), "--strict" in chosen, "--reference" in chosen, needed)
+        if verb == "python":
+            from .python import show, write
+            unit = prepare(argv[0])
+            return write(unit, argv[1]) if len(argv) > 1 else show(unit)
         if verb == "needs":
             return needs(argv[0], "--json" in chosen)
         if verb == "check":

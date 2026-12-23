@@ -100,6 +100,8 @@ def tokenize(src, first_line=1, inside=None):
                 bad("raw string '...' is not closed on this line", "close it, or use \"...\" if the text contains a '")
             toks.append(("raw", src[i + 1:j], line))
             i = j + 1
+        elif c == "f" and src[i + 1:i + 2] == '"':  # every "..." fills in {x}, so Python's f changes nothing
+            i += 1
         elif c == '"':
             parts, buf, i, start = [], [], i + 1, line
             while True:
@@ -238,6 +240,7 @@ class Parser:
         self.promises = None  # `ensures` lines, likewise
         self.kinds = {}       # `var` names with a declared kind
         self.rules, self.ruled, self.keyed = [], [], []  # `where` and `by` in kinds
+        self.key = None       # `by name` found inside the braces of an item
         self.shapes, self.named = {}, []  # what `shape` lines define, and where shapes are used
 
     # -- helpers
@@ -283,8 +286,6 @@ class Parser:
             before = self.t[self.p - 1]
             if before[0] == "name" and before[1] in FOREIGN:
                 fix = f"Ground has no `{before[1]}`; write `{FOREIGN[before[1]]}`"
-            elif self.at("if"):
-                fix = "write `if c then a else b`, not `a if c else b`"
             elif self.at("="):
                 fix = "to compare use `==`; to define a new name use `let` or `var`"
             elif self.at("then"):
@@ -514,11 +515,17 @@ class Parser:
         """`text`, `number? 0..5`, `[text]`, `{name: text, age: int 0..}`, `"yes" | "no"` or the name of a shape."""
         k, v, line = self.next()
         if v == "[" and k == "op":
+            inside, self.key = self.key, None
             out = Kind("list", item=self.kind())
-            if self.take("by"):
+            out.key, self.key = self.key, inside
+            if out.key:
+                self.keyed.append((out, line))
+            elif self.take("by"):
                 out.key = self.name("after `by`")
                 self.keyed.append((out, line))
+            self.also(out.item)
             self.need("]", "to close the kind of a list")
+            self.also(out.item)
         elif v == "{" and k == "op":
             if self.at("*") and self.t[self.p + 1][:2] == ("op", ":"):
                 self.p += 2
@@ -527,7 +534,7 @@ class Parser:
                 out.optional = bool(self.take("?"))
                 return out
             outer, self.rules = self.rules, []
-            out = Kind("map", fields=dict(self.items("}", self.part)))
+            out = Kind("map", fields=dict(self.items("}", self.part, "by" if self.t[self.p - 2][:2] == ("op", "[") else None)))
             out.rules, self.rules = self.rules, outer
             if self.t[self.p][:2] == ("name", "where"):
                 out.rules.append(self.rule(out.fields))
@@ -563,6 +570,15 @@ class Parser:
                 raise Problem("syntax", f"the range {out.low}..{out.high} is empty", line, "put the smaller number first")
             out.optional = bool(self.take("?")) or out.optional
         return out
+
+    def also(self, item):
+        """`where` may also stand behind `by name` or behind the `]`; it is about each item all the same."""
+        if self.t[self.p][:2] == ("name", "where"):
+            if item.fields is None:
+                raise Problem("syntax", "`where` needs items whose parts are written here", self.t[self.p][2], "write `[{a: number, b: number} where a <= b]`, or put `where` in the shape")
+            if not item.rules:
+                self.ruled.append(item)
+            item.rules.append(self.rule(item.fields))
 
     def part(self):
         k, v, line = self.next()
@@ -616,7 +632,35 @@ class Parser:
         lam = self.lambda_params()
         if lam is not None:
             return ("lambda", line, lam, self.expr())
-        return self.pipe()
+        a = self.pipe()
+        if self.at("if"):  # Python's order: `a if c else b`
+            self.next()
+            cond = self.pipe()
+            self.need("else", "in `a if c else b`", "an `if` expression needs both branches")
+            return ("ifx", line, cond, a, self.expr())
+        return a
+
+    def list_or_loop(self, line):
+        """`[a, b]`, or Python's `[f(x) for x in xs if c]`, which is `map` and `filter`."""
+        self.skip_nl()
+        start = self.p
+        if not self.at("]"):
+            one = self.expr()
+            self.skip_nl()
+            if self.take("for"):
+                k, name, at = self.next()
+                if k != "name" or not self.at("in"):
+                    raise Problem("syntax", "`[... for x in list]` takes one name", at, "use a `for` statement for more than one")
+                self.next()
+                seq = self.pipe()
+                self.skip_nl()
+                if self.take("if") or self.t[self.p][:2] == ("name", "where") and self.next():
+                    seq = ("call", line, ("name", line, "filter"), [seq, ("lambda", line, [name], self.pipe())])
+                    self.skip_nl()
+                self.need("]", "to close the list")
+                return ("call", line, ("name", line, "map"), [seq, ("lambda", line, [name], one)])
+        self.p = start
+        return ("list", line, self.items("]", self.expr))
 
     def lambda_params(self):
         t, p = self.t, self.p
@@ -722,7 +766,7 @@ class Parser:
             return ("named", line, name, self.expr())
         return self.expr()
 
-    def items(self, closer, one):
+    def items(self, closer, one, last=None):
         out = []
         self.skip_nl()
         while not self.at(closer):
@@ -731,6 +775,11 @@ class Parser:
             if not self.take(","):
                 break
             self.skip_nl()
+        if last and self.take(last):  # `[{name: text by name}]` for `[{name: text} by name]`
+            self.key = self.name("after `by`")
+            self.skip_nl()
+        if closer == "}" and self.at("for"):
+            raise Problem("syntax", "`{... for ...}` does not exist", self.t[self.p][2], "for different values write `unique(list)`, for a map `key_by(list, x -> key)`, `count_by` or `group_by`")
         self.need(closer, "to close the list")
         return out
 
@@ -767,6 +816,8 @@ class Parser:
             return ("lit", line, v)
         if k == "str":
             return self.string(v, line)
+        if k == "name" and v in ("True", "False", "None"):
+            return ("lit", line, {"True": True, "False": False, "None": None}[v])
         if k == "name":
             return ("name", line, v)
         if k == "kw" and v in ("true", "false", "none"):
@@ -776,7 +827,7 @@ class Parser:
             self.need(")", "to close `(`")
             return e
         if k == "op" and v == "[":
-            return ("list", line, self.items("]", self.expr))
+            return self.list_or_loop(line)
         if k == "op" and v == "{":
             return ("map", line, self.items("}", self.pair))
         self.p -= 1

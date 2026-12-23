@@ -1,0 +1,22 @@
+# From superpowers find-polluter.sh: which test leaves this file behind?
+require len(args()) == 2, "usage: find-polluter FILE_TO_CHECK TEST_PATTERN"
+let target = args()[0]
+let pattern = args()[1]
+show "🔍 Searching for test that creates: {target}\nTest pattern: {pattern}\n"
+let tests = sort(files(match_replace(pattern, '^\./', "")))
+show "Found {len(tests)} test files\n"
+for i, test in tests
+  if exists(target)
+    show "⚠️  Pollution already exists before test {i + 1}/{len(tests)}\n   Skipping: ./{test}"
+    continue
+  end if
+  show "[{i + 1}/{len(tests)}] Testing: ./{test}"
+  let _ = try run(["npm", "test", "./{test}"])
+  if exists(target)
+    show "\n🎯 FOUND POLLUTER!\n   Test: ./{test}\n   Created: {target}\n\nPollution details:"
+    show trim(run(["ls", "-la", target]).out)
+    show "\nTo investigate:\n  npm test ./{test}    # Run just this test\n  cat ./{test}         # Review test code"
+    exit(1)
+  end if
+end for
+show "\n✅ No polluter found - all tests clean!"

@@ -5,7 +5,7 @@ description: Use when writing, reading, changing or debugging .gnd files, when t
 
 # Ground
 
-Ground is a small language that runs on Python. Print its full guide before writing any code in it:
+Ground is a small language that runs on Python. Print its short guide before writing any code in it. For more than a few lines, or to change an existing file, print `guide all` instead:
 
 ```bash
 python3 -S "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" guide

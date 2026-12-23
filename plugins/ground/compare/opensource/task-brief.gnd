@@ -1,0 +1,128 @@
+# From superpowers task-brief: cuts one task, with the plan's header, out of a plan.
+
+fn level(line)
+  example level("## Task 1: a") is 2
+  return len(match(line, '^#+').text)
+end level
+
+# "" when the line is no task heading.
+fn task_id(line)
+  example task_id("### Task 2.1: x") is "2.1"
+  example task_id("### Task list") is ""
+  let id = match(line, '^#+[ \t]+Task[ \t]+([A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)').groups[0] ?? ""
+  return if id matches '[0-9]' then id else ""
+end task_id
+
+# Which lines are in a code block, and where a block that never closes begins.
+fn fences(rows)
+  example fences(["a", "```", "# Task 1", "```", "b"]) is {inside: [false, true, true, false, false], open: -1, hides: false}
+  example fences(["~~~", "## Task 1", "```"]) is {inside: [true, true, true], open: 0, hides: true}
+  let inside = []
+  var mark = ""
+  var open = -1
+  var hides = false
+  for i, line in rows
+    if mark == ""
+      mark = match(line, '^ {0,3}(`{3,})[^`]*$|^ {0,3}(~{3,})').text.trim() ?? ""
+      if mark != ""
+        mark = match(mark, '^(`+|~+)').text
+        open = i
+        hides = false
+      end if
+    elif line matches '^ {0,3}(`{3,}|~{3,})[ \t]*$' and starts(trim(line), mark)
+      mark = ""
+      open = -1
+      hides = false
+    end if
+    if mark != "" and line matches '^#+[ \t]+Task[ \t]'
+      hides = true
+    end if
+    push(inside, mark != "")
+  end for
+  return {inside: inside, open: open, hides: hides}
+end fences
+
+# What comes before the first task, without the note to workers.
+fn header(rows, inside, n)
+  example header(["", "# P", "> **For agentic workers:** x", "> y", "", "Goal", "---"], [false, false, false, false, false, false, false], "1")[4] is "# P"
+  example header([], [], "1") is []
+  let kept = []
+  var quote = false
+  for i, line in rows
+    if not inside[i] and line matches '^#+[ \t]+(Chunk|Phase|Wave|Stage|Part|Milestone|Batch|Group)([ \t]+[0-9IVXivxA-Za-z]+|[ \t]*(:|—|–|-))'
+      break
+    end if
+    if not inside[i] and (line matches '^>[ \t]*\*\*For agentic workers:\*\*' or quote and starts(line, ">"))
+      quote = true
+      continue
+    end if
+    let after = quote
+    quote = false
+    if after and trim(line) == "" and (len(kept) == 0 or trim(kept[-1]) == "")
+      continue
+    end if
+    push(kept, line)
+  end for
+  let start = find_first(kept, false)
+  let end_ = find_first(reverse(kept), true)
+  if start == len(kept)
+    return []
+  end if
+  return ["> **From the plan header.** Its Global Constraints bind this task. The", "> rest is context for the whole plan, not work for this task: your", "> requirements are the Task {n} section after the line of dashes.", ""] + kept[start:len(kept) - end_] + ["", "---", ""]
+end header
+
+fn find_first(rows, rules)
+  example find_first(["", "a"], false) is 1
+  example find_first(["", "---", "a"], true) is 2
+  for i, row in rows
+    if not (row matches '^[ \t]*$' or rules and row matches '^---[ \t]*$')
+      return i
+    end if
+  end for
+  return len(rows)
+end find_first
+
+require len(args()) == 3, "usage: task-brief PLAN_FILE TASK_NUMBER OUTFILE"
+let plan = args()[0]
+let n = args()[1]
+let out = args()[2]
+let rows = lines(read(plan))
+let fence = fences(rows)
+let ids = [if fence.inside[i] then "" else task_id(rows[i]) for i in range(len(rows))]
+let tasks = filter(range(len(rows)), i -> ids[i] != "")
+let brief = []
+var depth = 0          # of the heading of this task; 0 outside it
+var begun = -1
+var stopped = false
+for i, line in rows
+  if ids[i] != ""
+    let part = depth > 0 and level(line) > depth and starts(ids[i], n) and slice(ids[i], len(n), len(n) + 1) matches '^[A-Za-z.]'
+    if not part
+      depth = if ids[i] == n then level(line) else 0
+      if depth > 0
+        if begun < 0
+          for row in header(rows[0:tasks[0]], fence.inside, n)
+            push(brief, row)
+          end for
+        end if
+        begun = i
+      end if
+    end if
+  elif depth > 0 and not fence.inside[i] and (begun == tasks[-1] or i > tasks[-1]) and line matches '^#+[ \t]+[^ \t]' and level(line) <= depth
+    show "task-brief: Task {n} is the plan's last task; its brief ends before the plan-level heading \"{line}\", and the plan from that heading on is in no brief"
+    depth = 0
+    stopped = true
+  end if
+  if depth > 0
+    push(brief, line)
+  end if
+end for
+
+let where_ = "the code fence opened at line {fence.open + 1} of {plan} never closes"
+require not (fence.hides and (depth > 0 or stopped)), "{where_}, so no Task heading after it can be seen; close that fence in the plan and rerun"
+require len(brief) > 0, "task {n} not found in {plan} (no heading matching 'Task {n}')"
+if fence.open >= 0 and depth > 0
+  show "task-brief: warning: {where_}; it hides no Task heading, so this brief is complete"
+end if
+write(out, join(brief, "\n") + "\n")
+show "wrote {out}: {len(brief)} lines"

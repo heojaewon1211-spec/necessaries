@@ -143,7 +143,11 @@ class Whole:
 
     def visit(self, facts, e):
         """Note every call of a function of the program in this expression."""
-        if not isinstance(e, (tuple, list)) or not e or e[0] == "lit":
+        if isinstance(e, list):  # may hold bare names, and a variable may be called `call`
+            for x in e:
+                self.visit(facts, x)
+            return
+        if not isinstance(e, tuple) or not e or e[0] == "lit":
             return
         if e[0] == "name" and len(e) == 3:
             f = function(e[2], facts.unit)

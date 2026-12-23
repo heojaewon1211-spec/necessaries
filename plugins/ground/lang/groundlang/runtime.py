@@ -36,6 +36,8 @@ def render(v, limit):
 
 
 def equal(a, b):
+    if a.__class__ is b.__class__:
+        return a == b
     ka, kb = kind(a), kind(b)
     if ka != kb and "none" not in (ka, kb):
         raise bug(f"comparing {ka} with {kb} is always false", "convert one side: `number(x)` or `text(x)`")
@@ -78,6 +80,8 @@ def rest(a, b):
 
 
 def inside(a, b):
+    if a.__class__ is str and b.__class__ in SIZED:
+        return a in b
     kb = kind(b)
     if kb == "map" and kind(a) in ("list", "map"):
         raise bug(f"a map key cannot be a {kind(a)}")
@@ -86,6 +90,17 @@ def inside(a, b):
     if kb == "text" and kind(a) == "text":
         return a in b
     raise bug(f"cannot look for {kind(a)} in {kb}")
+
+
+SIZED = (str, list, dict)
+GONE = object()
+
+
+def gone(c, k):
+    """What `c.k` gives on the way through `a.b.c ?? default`: a missing key is fine there, anything else is not."""
+    if c is GONE or c.__class__ is dict:
+        return GONE
+    return index(c, k)
 
 
 def match(a, b):
@@ -110,7 +125,7 @@ def index(c, i):
             raise bug(f"a map key cannot be a {kind(i)}")
         if i in c:
             return c[i]
-        raise Failure(f"the map has no key {text(i)!r}; it has: {', '.join(map(str, list(c)[:12])) or 'nothing'}", near(str(i), c) or "handle the missing case: `m.key ?? default`")
+        raise Failure(lambda: f"the map has no key {text(i)!r}; it has: {', '.join(map(str, list(c)[:12])) or 'nothing'}", lambda: near(str(i), c) or "handle the missing case: `m.key ?? default`")
     if k in ("list", "text"):
         if kind(i) != "number" or i != int(i):
             raise bug(f"a {k} is indexed by a whole number, got {kind(i)}")
@@ -165,8 +180,11 @@ def call(f, *args):
     return f(*args)
 
 
+LOST = (IndexError, KeyError, TypeError)
+
+
 def lost(exc):
-    """The Failure that a plain Python IndexError stands for. Compiled code leaves `list[i]` unguarded where it
+    """The Problem that a plain Python error stands for. Compiled code leaves `list[i]` and `map.key` unguarded where it
     can be looked at again; `_risky` has the source of each such access, by line."""
     tb = exc.__traceback__
     while tb.tb_next:
@@ -218,8 +236,9 @@ def fallback(a, b):
         return a()
     except Failure:
         return b()
-    except IndexError as e:
-        if not lost(e):
+    except LOST as e:
+        p = lost(e)
+        if not isinstance(p, Failure):
             raise
         return b()
 
@@ -229,9 +248,9 @@ def attempt(a):
         return {"ok": True, "value": a(), "reason": ""}
     except Failure as p:
         return {"ok": False, "value": None, "reason": p.message}
-    except IndexError as e:
+    except LOST as e:
         p = lost(e)
-        if not p:
+        if not isinstance(p, Failure):
             raise
         return {"ok": False, "value": None, "reason": p.message}
 
@@ -301,16 +320,31 @@ def count(keys):
 
 class Pattern:
     """A regular expression that is only prepared when it is needed: loading `re` takes longer than most programs."""
-    __slots__ = ("source", "last", "result")
+    __slots__ = ("source", "many", "search", "sub")
 
-    def __init__(self, source):
-        self.source, self.last, self.result = source, None, None
+    def __init__(self, source, many=False):
+        self.source, self.many, self.search, self.sub = source, many, self.first, self.first_sub  # many: written more than once in the program
 
-    def search(self, s):
-        """The same text is often asked twice: `if line matches 'x'`, then `match(line, 'x')`."""
-        if s is not self.last:
-            self.last, self.result = s, (B.PATTERNS.get(self.source) or B.rx(self.source)).search(s)
-        return self.result
+    def first(self, s):
+        search = B.rx(self.source).search
+        self.search = twice(search) if self.many else search
+        return self.search(s)
+
+    def first_sub(self, new, s):
+        self.sub = B.rx(self.source).sub
+        return self.sub(new, s)
+
+
+def twice(search):
+    """The same text is often asked twice: `if line matches 'x'`, then `match(line, 'x')`."""
+    last = result = None
+
+    def again(s):
+        nonlocal last, result
+        if s is not last:
+            last, result = s, search(s)
+        return result
+    return again
 
 
 def recall(raw, words):
@@ -374,7 +408,7 @@ RUNTIME = {"_call": call, "_fallback": fallback, "_attempt": attempt, "_settle":
            "_range": counting, "_show": show, "_failed": failed, "_not_list": not_list, "_truth": truth, "_text": text, "_bool": boolean,
            "_eq": equal, "_less": less, "_arith": arith, "_in": inside, "_match": match, "_index": index, "_check": check, "_as": B.read_as, "_promise": keep_promise,
            "_too_long": too_long, "_rounds": turns, "_D": DEFAULT, "_NUM": NUM, "_ADD": (int, float, str, list), "_ORDER": (int, float, str), "_div": div, "_floor": floor, "_rest": rest,
-           "_count": count, "_found": found, "_groups": groups, "_group": group, "_sort": B.sort, "_sum": B.add_up, "_ranked": B.ranked, "_zero": zero, "_json": B.from_json, "_risky": {}, "_recall": recall, "_table": B.table, "_SIZED": (str, list, dict)}
+           "_count": count, "_found": found, "_groups": groups, "_group": group, "_sort": B.sort, "_sum": B.add_up, "_ranked": B.ranked, "_zero": zero, "_json": B.from_json, "_risky": {}, "_recall": recall, "_table": B.table, "_SIZED": SIZED, "_gone": gone, "_GONE": GONE}
 
 
 def give_rule(rule, direct, fields):
@@ -392,7 +426,7 @@ def explain(exc, lines):
         if tb.tb_frame.f_code.co_filename == FILE and not tb.tb_frame.f_code.co_name.startswith("rule"):
             spot = tb
         tb = tb.tb_next
-    if isinstance(exc, IndexError):
+    if isinstance(exc, LOST):
         exc = lost(exc) or exc
     if isinstance(exc, Problem):
         p = exc

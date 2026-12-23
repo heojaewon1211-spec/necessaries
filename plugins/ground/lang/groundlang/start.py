@@ -51,7 +51,8 @@ def folder():
 
 
 def slot(room, path):
-    name = os.fsencode(path)
+    """Two copies of Ground, or two versions of Python, on one computer must not overwrite each other's work."""
+    name = os.fsencode("\0".join((path, __file__, sys.version)))
     return os.path.join(room, f"{crc32(name):08x}{len(name)}.run")
 
 
@@ -84,7 +85,7 @@ def keep(units, compiled, found):
                         k.name, [place[id(r)] for r in k.rules], k.key)
         return numbers[id(k)]
     try:
-        consts = [(n, getattr(v, "source", None) or number(v)) for n, v in compiled.consts.items()]
+        consts = [(n, (v.source, v.many) if hasattr(v, "source") else number(v)) for n, v in compiled.consts.items()]
         lines = [(units.index(u), line) for u, line in compiled.lines]
         data = marshal.dumps((stamp(), [(u.path, u.src) for u in units], (compiled.binary, compiled.risky), lines, consts, kinds, rules,
                               [(f"f{f.unit.id}_{f.name}", f.arity) for f in compiled.built], [f"main{u.id}" for u in compiled.units],
@@ -136,7 +137,7 @@ def wake(data):
         for n, f in table.items():
             space["b_" + n] = f
     for n, v in consts:
-        space[n] = Pattern(v) if v.__class__ is str else made[v]
+        space[n] = Pattern(*v) if v.__class__ is tuple else made[v]
     space["_risky"] = binary[1]
     exec(binary[0], space)
     for rule, (_, _, name, fields) in zip(ruled, rules):

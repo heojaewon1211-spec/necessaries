@@ -23,7 +23,13 @@ def bug(message, fix=None):
     return Problem("type", message, None, fix)
 
 
+KIND_NAMES = {type(None): "none", bool: "bool", int: "number", float: "number", str: "text", list: "list", dict: "map"}
+
+
 def kind(v):
+    known = KIND_NAMES.get(v.__class__)
+    if known:
+        return known
     if v is None:
         return "none"
     if isinstance(v, bool):
@@ -97,6 +103,13 @@ def define(table, spec, optional=0, name=None):
                 if a.__class__ not in one or b.__class__ not in two:
                     wants(n, spec, (a, b))
                 return f(a, b)
+        elif len(spec) == 3 and not optional and all(ok):
+            one, two, three = ok
+
+            def g(a, b, c):
+                if a.__class__ not in one or b.__class__ not in two or c.__class__ not in three:
+                    wants(n, spec, (a, b, c))
+                return f(a, b, c)
         else:
             def g(*args):
                 wants(n, spec, args)
@@ -216,7 +229,7 @@ def match_all(s, pattern):
 
 @pure("ttt")
 def match_replace(s, pattern, new):
-    return rx(pattern).sub(lambda m: new, s)
+    return rx(pattern).sub((lambda m: new) if "\\" in new else new, s)
 
 
 @pure("lf", 1)
@@ -396,7 +409,7 @@ def ranked(name, pick, xs, ranks):
     except TypeError:
         raise bug(f"{name}: the values are of different kinds and have no order") from None
     first = [x for x, r in zip(xs, ranks) if r == top]
-    if len(first) > 1:
+    if len(first) > 1 and any(x != first[0] for x in first):
         raise Failure(f"{name}: {len(first)} items share {sample(top)}: {', '.join(sample(x) for x in first[:3])}", f"when any of them will do, write `sort(list, x -> key)[{-1 if name == 'max_by' else 0}]`")
     return first[0]
 
@@ -427,7 +440,10 @@ def add_days(date, n):
 
 @pure("tt")
 def days_between(a, b):
-    return (a_day(b, "days_between") - a_day(a, "days_between")).days
+    days = (a_day(b, "days_between") - a_day(a, "days_between")).days
+    if days < 0:
+        raise Failure(f"days_between: {b} is before {a}", "when that is fine, write `-days_between(later, earlier)` for it")
+    return days
 
 
 @pure("t")

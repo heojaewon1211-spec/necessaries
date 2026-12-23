@@ -32,6 +32,8 @@ Python 3.9 이상과 git이 필요합니다. 외부 패키지와 네트워크는
 
 위 도구는 모두 Ground로 작성했습니다. 문법과 명령어는 [ground 저장소](https://github.com/heojaewon1211-spec/ground)에 있습니다.
 
+[Python, Bash와 비교한 결과](plugins/ground/compare)도 있습니다.
+
 ## 효과: 아직 증명되지 않음
 
 도구가 의도대로 동작하는 것은 테스트로 확인했지만, Claude의 결과가 나아진다는 것은 아직 증명하지 못했습니다. 작은 모델(Haiku)로 짧게 비교한 결과입니다.

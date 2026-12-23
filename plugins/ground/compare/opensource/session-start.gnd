@@ -1,0 +1,15 @@
+# From superpowers hooks/session-start: puts a skill into the start of a session.
+let skill = trim(read("{env("PLUGIN_DIR")}/skills/using-superpowers/SKILL.md"))
+let context = "<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\n**Below is the full content of your 'superpowers:using-superpowers' skill - your introduction to using skills. For all other skills, use the 'Skill' tool:**\n\n{skill}\n</EXTREMELY_IMPORTANT>"
+
+fn given(name) effect
+  return (env(name) ?? "") != ""
+end given
+
+if given("CURSOR_PLUGIN_ROOT")
+  show json_text({additional_context: context})
+elif given("MUSE_PLUGIN_ROOT") or (given("CLAUDE_PLUGIN_ROOT") and not given("COPILOT_CLI"))
+  show json_text({hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: context}})
+else
+  show json_text({additionalContext: context})
+end if

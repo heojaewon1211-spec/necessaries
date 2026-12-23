@@ -211,7 +211,7 @@ def form(e, names, unit):
 
 def assigned(node, out):
     """Every key that some line gives to a map after it was made."""
-    if isinstance(node, tuple) and node and node[0] == "set" and node[2][0] in ("field", "index"):
+    if isinstance(node, tuple) and node and node[0] == "set" and isinstance(node[2], tuple) and node[2][0] in ("field", "index"):
         key = node[2][3]
         out.add(key if isinstance(key, str) else key[2] if key[0] == "lit" else "*")
     if isinstance(node, (tuple, list)):

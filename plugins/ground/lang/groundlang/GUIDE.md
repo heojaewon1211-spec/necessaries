@@ -94,6 +94,7 @@ let percent = args()[0] as number 0..100            # outside the limits the pro
 - `"..."` fills in `{expr}` (`"{}"` and `"{"` alone are plain text) and knows `\n \t \" \\ \{ \}`. `'...'` is raw: use it for regular expressions.
 - `+ - * / // %`, `+= -= *= /=`, `and or not`, `in`, `not in`. No `**`, no chained comparisons.
 - `if c then a else b` is the expression form. Put it in parentheses inside a larger expression.
+- Python's `a if c else b`, `[f(x) for x in xs if c]`, `True False None` and `f"..."` are understood too.
 - `x -> x + 1` and `(a, b) -> a + b` are short functions. They hold one expression.
 - `require condition, "message"` stops with a message. In a function it states what the caller must give, and `ensures condition` states what the function gives back, as `result`.
 - `use "lib.gnd"` at the top brings in the functions and `let` values of a file next to this one.
@@ -114,7 +115,7 @@ Pure
 - One item or a clear answer, else a failure: `only(list)`, `max_by(list, x -> key)`, `min_by(list, x -> key)`, `key_by(list, x -> key)` (map; no key twice)
 - Maps: `keys values has(map, key)`, `group_by(list, x -> key)`, `count_by(list, x -> key)`
 - Other: `kind(x) hash(text) json_parse(text) json_text(x) csv_parse(text, sep) csv_text(rows) basename dirname path_join(a, b) relative(path, base)`
-- Dates: `add_days(date, n) days_between(from, to) weekday(date)`, `seconds("09:30")` since midnight or `seconds("2026-12-31T09:30:00")` since 1970, and the effect `today()`
+- Dates: `add_days(date, n) days_between(from, to)` (fails when they are the wrong way round), `weekday(date)`, `seconds("09:30")` since midnight or `seconds("2026-12-31T09:30:00")` since 1970, and the effect `today()`
 
 Effect. Writing files, running programs, using the network and calling Python (except `math`) need permission from the command line: `ground run --allow-write=out --allow-run=git --allow-net=example.com --allow-python=statistics FILE`. `ground needs FILE` lists what a program would use, what it guesses, and the options for it. Do not add a permission the user has not agreed to. A refusal is not a failure: `??` and `try` do not catch it.
 - Files: `read(path) read_json(path) read_csv(path, sep) write(path, text) exists is_file files(glob) read_jsonl mtime size absolute`
