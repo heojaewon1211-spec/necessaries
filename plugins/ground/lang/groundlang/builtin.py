@@ -139,7 +139,17 @@ pure("tt", name="ends")(str.endswith)
 pure("m", name="keys")(lambda m: list(m))
 pure("m", name="values")(lambda m: list(m.values()))
 pure("ma", name="has")(lambda m, k: kind(k) not in ("list", "map") and k in m)
-pure("l", name="sum")(sum)
+
+
+def add_up(xs):
+    try:
+        return sum(xs)
+    except TypeError:
+        raise bug(f"sum: every value must be a number, got {next(kind(x) for x in xs if kind(x) not in ('number', 'bool'))}") from None
+
+
+pure("lf", 1, name="sum")(lambda xs, f=None: add_up(xs if f is None else [f(x) for x in xs]))
+pure("lf", name="count")(lambda xs, f: sum([truth(f(x), "count") for x in xs]))
 pure("l", name="reverse")(lambda xs: xs[::-1])
 pure("tn", name="repeat")(lambda s, n: s * int(n))
 pure("n", name="abs")(abs)
@@ -672,7 +682,7 @@ def push(xs, v):
 # What each built-in returns, where that is always the same kind.
 RESULT = {}
 for _kind, _names in {
-    "number": "days_between len find sum abs round number seconds mtime size now",
+    "number": "days_between len count find sum abs round number seconds mtime size now",
     "text": "add_days weekday csv_text fetch today text kind join trim lower upper replace repeat escape hash basename dirname path_join relative json_text match_replace read env cwd home absolute stdin",
     "bool": "starts ends has any all glob_match exists is_file",
     "list": "csv_parse read_csv lines split keys values reverse map filter range match_all sort unique push read_jsonl files args",
@@ -706,6 +716,8 @@ def allowed(v, spec):
 def kind_text(spec, inside=False):
     if spec.name:
         out = spec.name
+    elif spec.item and spec.base == "map":
+        out = f"{{*: {kind_text(spec.item)}}}"
     elif spec.item:
         out = f"[{kind_text(spec.item)}" + (f" by {spec.key}]" if spec.key else "]")
     elif spec.fields is not None:
@@ -756,8 +768,8 @@ def check_kind(v, spec, what):
     if not allowed(v, spec):
         raise Failure(f"{what} must be {kind_text(spec)}, got {sample(v)}")
     if spec.item and spec.item.base != "any":
-        for i, x in enumerate(v):
-            check_kind(x, spec.item, f"{what}, item {i + 1}")
+        for i, x in v.items() if spec.base == "map" else enumerate(v, 1):
+            check_kind(x, spec.item, f"{what}, `{i}`" if spec.base == "map" else f"{what}, item {i}")
         if spec.key:
             no_twins(v, spec.key, f"{what}: ")
     for name, part in (spec.fields or {}).items():
@@ -823,6 +835,13 @@ def quick(spec):
                     if len(known) < 20000:
                         known.add(v)
                     return v
+            raise Unusual
+    elif item and base == "map":
+        one = quick(item)
+
+        def go(v):
+            if v.__class__ is dict:
+                return {k: one(x) for k, x in v.items()}
             raise Unusual
     elif item and not spec.key:
         one = quick(item)
@@ -896,6 +915,8 @@ def convert(v, spec, at=""):
         v = v.lower() == "true"
     if kind(v) != base or not allowed(v, spec):
         raise Failure(f"{at or 'the value'} must be {kind_text(spec)}, got {sample(v)}")
+    if spec.item and base == "map":
+        return {k: convert(x, spec.item, f"{at}, `{k}`" if at else f"`{k}`") for k, x in v.items()}
     if spec.item:
         part = spec.item
         out = [convert(x, part, f"{at}, item {i}" if at else f"item {i}") for i, x in enumerate(v, 1)]

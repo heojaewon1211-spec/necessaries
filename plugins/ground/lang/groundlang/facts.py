@@ -12,7 +12,7 @@ from .check import Function, arrange, function, returns, target
 
 NEVER = "never"
 NUMBERS = ("int", "number")
-PER_ITEM = ("map", "filter", "any", "all", "sort", "group_by", "count_by", "key_by", "max_by", "min_by")
+PER_ITEM = ("map", "filter", "any", "all", "sort", "group_by", "count_by", "key_by", "max_by", "min_by", "sum", "count")
 FRESH = {"map", "filter", "sort", "unique", "reverse", "range", "keys", "values", "split", "lines", "slice", "group_by", "count_by", "key_by", "match_all", "files", "args"}
 MATCH = ("rec", (("text", "text"), ("groups", ("list", "text")), ("at", "int")))
 
@@ -62,6 +62,8 @@ def of_kind(k, calm):
         return None
     if k.base == "list":
         return "list", of_kind(k.item, calm) if calm and k.item else None
+    if k.base == "map" and k.item:
+        return "map", None, of_kind(k.item, calm) if calm and k.name is None else None
     if k.base == "map":
         if calm and k.fields and k.name is None:
             return "rec", tuple((n, of_kind(f, calm)) for n, f in k.fields.items() if not f.optional)
@@ -216,7 +218,7 @@ class Scan:
                 self.look([s[2], s[3]], False)
                 self.block(s[4])
             elif k not in ("fn", "use"):
-                self.look(s[2:], False)
+                self.look(list(s[2:]), False)
 
     def bind(self, name, how, e):
         self.names.add(name)
@@ -424,7 +426,9 @@ class Facts:
         first = self.of(args[0]) if args and args[0][0] != "named" else None
         item = first[1] if first.__class__ is tuple and first[0] == "list" else NEVER if first == NEVER else None
         by = args[1] if len(args) > 1 and args[1][0] == "lambda" else None
-        if name in ("len", "count_by", "find"):
+        if name == "sum" and by:
+            return "int" if self.inside(by[2], item, by[3]) == "int" else "number"
+        if name in ("len", "count", "count_by", "find"):
             return ("map", (self.inside(by[2], item, by[3]) if by else None) if self.calm else None, "int") if name == "count_by" else "int"
         if name in ("lines", "split", "files", "args"):
             return "list", "text"

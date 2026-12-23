@@ -374,7 +374,7 @@ RUNTIME = {"_call": call, "_fallback": fallback, "_attempt": attempt, "_settle":
            "_range": counting, "_show": show, "_failed": failed, "_not_list": not_list, "_truth": truth, "_text": text, "_bool": boolean,
            "_eq": equal, "_less": less, "_arith": arith, "_in": inside, "_match": match, "_index": index, "_check": check, "_as": B.read_as, "_promise": keep_promise,
            "_too_long": too_long, "_rounds": turns, "_D": DEFAULT, "_NUM": NUM, "_ADD": (int, float, str, list), "_ORDER": (int, float, str), "_div": div, "_floor": floor, "_rest": rest,
-           "_count": count, "_found": found, "_groups": groups, "_group": group, "_sort": B.sort, "_ranked": B.ranked, "_zero": zero, "_json": B.from_json, "_risky": {}, "_recall": recall, "_table": B.table, "_SIZED": (str, list, dict)}
+           "_count": count, "_found": found, "_groups": groups, "_group": group, "_sort": B.sort, "_sum": B.add_up, "_ranked": B.ranked, "_zero": zero, "_json": B.from_json, "_risky": {}, "_recall": recall, "_table": B.table, "_SIZED": (str, list, dict)}
 
 
 def give_rule(rule, direct, fields):

@@ -520,6 +520,12 @@ class Parser:
                 self.keyed.append((out, line))
             self.need("]", "to close the kind of a list")
         elif v == "{" and k == "op":
+            if self.at("*") and self.t[self.p + 1][:2] == ("op", ":"):
+                self.p += 2
+                out = Kind("map", item=self.kind())
+                self.need("}", "to close the kind of a map", "write `{*: number 0..100}` when every value has the same kind, whatever the keys are")
+                out.optional = bool(self.take("?"))
+                return out
             outer, self.rules = self.rules, []
             out = Kind("map", fields=dict(self.items("}", self.part)))
             out.rules, self.rules = self.rules, outer

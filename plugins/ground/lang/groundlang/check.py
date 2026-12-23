@@ -179,7 +179,7 @@ def arrange(f, args):
 
 SAME = ("filter", "sort", "unique", "reverse", "push", "slice")  # give back a list of the same items
 ITEM = ("only", "max_by", "min_by")
-PER_ITEM = ("map", "filter", "any", "all", "sort", "group_by", "count_by", "key_by", "max_by", "min_by")  # call their function with each item
+PER_ITEM = ("map", "filter", "any", "all", "sort", "group_by", "count_by", "key_by", "max_by", "min_by", "sum", "count")  # call their function with each item
 
 
 def form(e, names, unit):
@@ -194,7 +194,7 @@ def form(e, names, unit):
         return a if a and a is form(e[-1], names, unit) else None
     if k in ("field", "index"):
         whole = form(e[2], names, unit)
-        if whole and whole.item and k == "index":
+        if whole and whole.item and (k == "index" or whole.base == "map"):
             return whole.item
         name = e[3] if k == "field" else e[3][2] if e[3][0] == "lit" else None
         return whole.fields.get(name) if whole and whole.fields and isinstance(name, str) else None

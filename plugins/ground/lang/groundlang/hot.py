@@ -10,7 +10,7 @@ HOT = 40              # calls of a function, or rounds of a `for`, before compil
 BUDGET = 3_000_000    # items looked at in search of a guess, per run; after that the interpreter does it
 SCALARS = {int, str, float, bool, type(None)}
 ITEMS = "items" + OWN  # no program can contain this name
-TAKES_FUNCTION = ("map", "filter", "any", "all", "sort")
+TAKES_FUNCTION = ("map", "filter", "any", "all", "sort", "sum", "count")
 
 
 class Closed(Exception):

@@ -481,7 +481,7 @@ class Compiler:
         return self.aside(lambda: f"_attempt(lambda: {self.expr(e[2])})")
 
     def e_as(self, e):
-        if e[2][0] == "call" and e[3].item and e[3].item.fields and not e[3].optional:
+        if e[2][0] == "call" and e[3].base == "list" and e[3].item and e[3].item.fields and not e[3].optional:
             name, args = target(e[2], self.unit)
             if name in ("read_json", "json_parse") and function(name, self.unit) in (B.PURE.get(name), B.EFFECT.get(name)):
                 return f"_json({name!r}, {self.const(e[3])}, {self.expr(args[0])})"
@@ -644,7 +644,7 @@ class Compiler:
             return self.expr(args[0])
         if name == "join" and item == "text" and args[1][0] == "lit" and types[1] == "text":
             return f"{args[1][2]!r}.join({self.expr(args[0])})"
-        if name == "sum" and item in ("int", "number") or name == "len" and (first == "text" or first.__class__ is tuple):
+        if name == "sum" and len(args) == 1 and item in ("int", "number") or name == "len" and (first == "text" or first.__class__ is tuple):
             return f"{name}({self.expr(args[0])})"
         if name == "match" and args[1][0] == "lit" and types == ["text", "text"]:
             return f"_found({self.const(Pattern(args[1][2]))}, {self.expr(args[0])})"
@@ -666,11 +666,11 @@ class Compiler:
         if name == "len":
             t = self.temp()
             return f"(len({t}) if ({t} := {self.expr(args[0])}).__class__ in _SIZED else b_len({t}))"
-        if name in ("map", "filter", "any", "all", "count_by", "group_by", "sort", "max_by", "min_by") and len(args) == 2 and args[1][0] == "lambda" and len(args[1][2]) == 1 and (name in ("map", "filter", "any", "all") or not self.has_effect(args[1])):
+        if name in ("map", "filter", "any", "all", "sum", "count", "count_by", "group_by", "sort", "max_by", "min_by") and len(args) == 2 and args[1][0] == "lambda" and len(args[1][2]) == 1 and (name in ("map", "filter", "any", "all", "sum", "count") or not self.has_effect(args[1])):
             t, p, body = self.temp(), args[1][2][0], args[1][3]
-            listed, before = self.listed(args[0]), self.type(args[0])
+            listed, before, numeric = self.listed(args[0]), self.type(args[0]), False
             seq = target(args[0], self.unit) if args[0][0] == "call" else (None, None)
-            if name in ("map", "filter", "any", "all", "count_by") and listed and seq[0] == "range":
+            if name in ("map", "filter", "any", "all", "sum", "count", "count_by") and listed and seq[0] == "range":
                 source = self.counted(seq[1])
             else:
                 source = self.expr(args[0])
@@ -678,15 +678,17 @@ class Compiler:
                 return f"([{self.expr(body)}] * len({source}))"
 
             def build():
+                nonlocal numeric
+                numeric = self.infer(body) == "number"
                 inner = self.expr(body)
-                if name in ("filter", "any", "all") and self.infer(body) != "bool":
+                if name in ("filter", "any", "all", "count") and self.infer(body) != "bool":
                     inner = f"_truth({inner}, {name!r})"
                 return inner
             inner = self.with_params([p], build, before[1] if listed else item_kind(target(args[0], self.unit)[0]) if args[0][0] == "call" else None)
             keys = f"[{inner} for v_{p} in {t}]"
-            loop = {"group_by": f"_group({t}, {keys})", "sort": f"_sort({t}, lambda v_{p}: {inner})", "max_by": f"_ranked('max_by', max, {t}, {keys})", "min_by": f"_ranked('min_by', min, {t}, {keys})", "count_by": f"_count([{inner} for v_{p} in {t}])", "map": f"[{inner} for v_{p} in {t}]", "filter": f"[v_{p} for v_{p} in {t} if {inner}]"}.get(name, f"{name}({inner} for v_{p} in {t})")
+            loop = {"sum": f"{'sum' if numeric else '_sum'}({keys})", "count": f"sum({keys})", "group_by": f"_group({t}, {keys})", "sort": f"_sort({t}, lambda v_{p}: {inner})", "max_by": f"_ranked('max_by', max, {t}, {keys})", "min_by": f"_ranked('min_by', min, {t}, {keys})", "count_by": f"_count([{inner} for v_{p} in {t}])", "map": f"[{inner} for v_{p} in {t}]", "filter": f"[v_{p} for v_{p} in {t} if {inner}]"}.get(name, f"{name}({inner} for v_{p} in {t})")
             if listed:
-                once = loop.replace(f" in {t}", f" in {source}") if name in ("map", "filter", "any", "all", "count_by") and ":=" not in source else None  # Python forbids `:=` there
+                once = loop.replace(f" in {t}", f" in {source}") if name in ("map", "filter", "any", "all", "sum", "count", "count_by") and ":=" not in source else None  # Python forbids `:=` there
                 return once or f"({loop} if ({t} := {source}) is not None else None)"
             return f"({loop} if ({t} := {source}).__class__ is list else _not_list({name!r}, {t}))"
         return f"b_{name}({', '.join(self.expr(a) for a in args)})"

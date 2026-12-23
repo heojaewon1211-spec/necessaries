@@ -8,7 +8,7 @@ A program is short: statements at the top level, no `main`, functions only for w
 
 ```
 let rows = read_csv("hours.csv") as [{name: text, hours: number 0..80} by name]
-show "total: {sum(map(rows, r -> r.hours))}"
+show "total: {sum(rows, r -> r.hours)}, long days: {count(rows, r -> r.hours > 8)}"
 ```
 
 It stops, and says where, when a column is missing, an hour is not a number or outside 0 to 80, a name is there twice, or there are no rows. The rest of the language:
@@ -70,10 +70,11 @@ Data from files, commands and arguments can be wrong. The program must stop, or 
 shape Row = {name: text, hours: number 0..80, day: date, team: "red" | "blue", note: text?} where hours > 0 or note != none
 
 let rows = read_csv("hours.csv") as [Row by name]   # texts become numbers, no name twice; the error names the row and column
-require sum(map(rows, r -> r.hours)) <= 400, "more hours than the team has"
+require sum(rows, r -> r.hours) <= 400, "more hours than the team has"
 let first = only(filter(rows, r -> r.day == "2026-01-02"))  # fails when there is none, or two
 let top = max_by(rows, r -> r.hours)                # fails when two share the first place
 let conf = read_json("conf.json") as {port: int 1..65535, tags: [text]}
+let shares = read_json("shares.json") as {*: number 0..100}   # any keys, every value within the limits
 let percent = args()[0] as number 0..100            # outside the limits the program stops
 ```
 
@@ -97,7 +98,7 @@ let percent = args()[0] as number 0..100            # outside the limits the pro
 - `use "lib.gnd"` at the top brings in the functions and `let` values of a file next to this one.
 - A name is defined once per function: change a `var` with `=`. A variable may share its name with a built-in: `let lines = lines(s)` works, and `lines(x)` still calls the built-in. `fn` only at the top level, and a value is given back only by `return`.
 - `xs[0]`, `xs[-1]`, `xs[1:3]`, `m.key`, `m["key"]`, `m.key = 1`. Lists and maps are shared when assigned, not copied.
-- Kinds: `text number int bool date time list map function any`, `[text]` for a list of texts, `text?` for text or none, `number 0..100`, `int 0..`, `"yes" | "no"`, `{name: text, age: int 0..}`, `[Row by name]`, and names given with `shape Name = KIND` at the top of the file. A `date` is text like `2026-12-31`, a `time` like `09:30`. They work for parameters, results, `let`, `var` and after `as`. A misspelt part of a shape is found before the program runs.
+- Kinds: `text number int bool date time list map function any`, `[text]` for a list of texts, `text?` for text or none, `number 0..100`, `int 0..`, `"yes" | "no"`, `{name: text, age: int 0..}`, `{*: number 0..}` for a map with any keys, `[Row by name]`, and names given with `shape Name = KIND` at the top of the file. A `date` is text like `2026-12-31`, a `time` like `09:30`. They work for parameters, results, `let`, `var` and after `as`. A misspelt part of a shape is found before the program runs.
 
 ## Built-in functions
 
@@ -107,7 +108,8 @@ Pure
 - Text: `len text trim lower upper lines split(s, sep) join(list, sep) replace(s, old, new) starts(s, x) ends(s, x) repeat(s, n) slice`, `find(s, part)` gives the position or -1. `split(s)` splits on spaces, `split(s, "")` into characters.
 - Regular expressions: `s matches 're'` is true or false, `match(s, 're')` gives `{text, groups, at}` or fails, `match_all(s, 're')` gives a list of those, `match_replace(s, 're', new)`, `escape(s)`. Also `glob_match(path, pattern)`.
 - Numbers: `number(text)` or fails, `abs round(n, digits) range(to) range(from, to)`, `min max` of a list or of several values
-- Lists: `push(list, x)` changes the list. The rest return new ones: `map filter any all sort(list, x -> key) unique reverse sum`
+- Lists: `push(list, x)` changes the list. The rest return new ones: `map filter any all sort(list, x -> key) unique reverse`
+- `sum(list)`, `sum(list, x -> number)`, `count(list, x -> condition)`
 - One item or a clear answer, else a failure: `only(list)`, `max_by(list, x -> key)`, `min_by(list, x -> key)`, `key_by(list, x -> key)` (map; no key twice)
 - Maps: `keys values has(map, key)`, `group_by(list, x -> key)`, `count_by(list, x -> key)`
 - Other: `kind(x) hash(text) json_parse(text) json_text(x) csv_parse(text, sep) csv_text(rows) basename dirname path_join(a, b) relative(path, base)`
