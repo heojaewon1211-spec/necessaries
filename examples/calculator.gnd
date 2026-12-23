@@ -1,0 +1,110 @@
+# calculator.gnd "2 * (3 + 4)" ["ANOTHER EXPRESSION" ...]
+# Supports + - * / parentheses, decimals and negative numbers.
+
+let TOKEN = '\d+(?:\.\d+)?|[-+*/()]'
+
+# Splits text into numbers and symbols. Anything else is an error.
+fn tokens(source)
+  example tokens("1 + 2.5") is ["1", "+", "2.5"]
+  example tokens("2 x 3") fails
+  let unknown = trim(sub(TOKEN, " ", source))
+  require unknown == "", "cannot read `{unknown}`"
+  return map(find_all(TOKEN, source), m -> m.text)
+end tokens
+
+fn apply(op, a, b)
+  example apply("+", 2, 3) is 5
+  example apply("-", 2, 3) is -1
+  example apply("*", 2, 3) is 6
+  example apply("/", 6, 4) is 1.5
+  example apply("/", 1, 0) fails
+  if op == "+"
+    return a + b
+  elif op == "-"
+    return a - b
+  elif op == "*"
+    return a * b
+  end if
+  require b != 0, "cannot divide by zero"
+  return a / b
+end apply
+
+# Each parse function returns the value and the position of the next token.
+
+# A number, a negative, or an expression in parentheses.
+fn parse_atom(ts, at)
+  example parse_atom(["7"], 0) is {value: 7, at: 1}
+  example parse_atom(["-", "7"], 0) is {value: -7, at: 2}
+  example parse_atom(["(", "7"], 0) fails
+  require at < len(ts), "the expression ends too early"
+  let t = ts[at]
+  if t == "-"
+    let inner = parse_atom(ts, at + 1)
+    return {value: 0 - inner.value, at: inner.at}
+  elif t == "("
+    let inner = parse_sum(ts, at + 1)
+    require (ts[inner.at] ?? "") == ")", "a `(` is never closed"
+    return {value: inner.value, at: inner.at + 1}
+  end if
+  require t matches '^\d', "expected a number but found `{t}`"
+  return {value: number(t), at: at + 1}
+end parse_atom
+
+# * and / bind tighter than + and -.
+fn parse_product(ts, at)
+  example parse_product(["8", "/", "2", "/", "2"], 0) is {value: 2, at: 5}
+  var left = parse_atom(ts, at)
+  while (ts[left.at] ?? "") in ["*", "/"] upto 1000
+    let right = parse_atom(ts, left.at + 1)
+    left = {value: apply(ts[left.at], left.value, right.value), at: right.at}
+  end while
+  return left
+end parse_product
+
+fn parse_sum(ts, at)
+  example parse_sum(["9", "-", "3", "-", "2"], 0) is {value: 4, at: 5}
+  var left = parse_product(ts, at)
+  while (ts[left.at] ?? "") in ["+", "-"] upto 1000
+    let right = parse_product(ts, left.at + 1)
+    left = {value: apply(ts[left.at], left.value, right.value), at: right.at}
+  end while
+  return left
+end parse_sum
+
+fn calculate(source)
+  example calculate("2 + 3 * 4") is 14
+  example calculate("(2 + 3) * 4") is 20
+  example calculate("-(1 + 2) * 2") is -6
+  example calculate("10 / 4 - 0.5") is 2
+  example calculate("") fails
+  example calculate("2 +") fails
+  example calculate("2 3") fails
+  example calculate("1 / (2 - 2)") fails
+  let ts = tokens(source)
+  let result = parse_sum(ts, 0)
+  require result.at == len(ts), "did not expect `{ts[result.at]}`"
+  return result.value
+end calculate
+
+# Hides floating point noise: 4.0 becomes 4, 0.30000000000000004 becomes 0.3.
+fn tidy(n)
+  example tidy(8 / 2) is "4"
+  example tidy(0.1 + 0.2) is "0.3"
+  example tidy(-7) is "-7"
+  return sub('\.0$', "", text(round(n, 10)))
+end tidy
+
+fn main() effect
+  let given = args()
+  let sources = if len(given) > 0 then given else ["2 + 3 * 4", "(2 + 3) * 4", "10 / 4", "1 / 0"]
+  for source in sources
+    let answer = try calculate(source)
+    if answer.ok
+      show "{source} = {tidy(answer.value)}"
+    else
+      show "{source} -> error: {answer.reason}"
+    end if
+  end for
+end main
+
+main()
