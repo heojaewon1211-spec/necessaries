@@ -83,8 +83,8 @@ def interpret(unit, machine):
         machine.block(u.body, u)(u.globals)
 
 
-def execute(unit, strict=False, reference=False):
-    """Run a checked program. Returns the exit code."""
+def execute(unit, strict=False, reference=False, found=None):
+    """Run a checked program. Returns the exit code. With `found`, what it needs, its translation is kept for the next start."""
     code, machine, compiled = 0, None, None
     try:
         if reference or any(uses_guess(u.body) for u in family(unit)):
@@ -95,6 +95,9 @@ def execute(unit, strict=False, reference=False):
             sys.setrecursionlimit(5000)
             compiled = Compiler(unit)
             compiled.load()
+            if found is not None:
+                from .start import keep
+                keep(family(unit), compiled, found)
             compiled.run()
     except SystemExit as e:
         code = e.code or 0
@@ -313,8 +316,8 @@ def prepare(path, src=None):
     return unit
 
 
-def permitted(unit):
-    found = permit.refused(unit)
+def permitted(unit, needed=None):
+    found = permit.refused(unit, needed)
     if found and any(a.startswith("--allow-") for a in B.ARGS):
         raise Stop([Problem("option", "the --allow- options go before the file name; after it they belong to the program", None, "ground run --allow-... FILE")])
     if found:
@@ -527,7 +530,9 @@ def main(argv=None):
         if verb == "run":
             path = argv.pop(0)
             B.ARGS[:] = argv
-            return execute(permitted(prepare(path)), "--strict" in chosen, "--reference" in chosen)
+            unit = prepare(path)
+            needed = permit.needs(unit)
+            return execute(permitted(unit, needed), "--strict" in chosen, "--reference" in chosen, needed)
         if verb == "needs":
             return needs(argv[0], "--json" in chosen)
         if verb == "check":
@@ -547,13 +552,3 @@ def main(argv=None):
             print("\n".join(report(p) for p in stop.found), file=sys.stderr)
             print(f"{len(stop.found)} problem(s); nothing was run", file=sys.stderr)
         return 2
-
-
-def entry():
-    try:
-        code = main()
-        sys.stdout.flush()
-    except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
-        code = 1
-    sys.exit(code)

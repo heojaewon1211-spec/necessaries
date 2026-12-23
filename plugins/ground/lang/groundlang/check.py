@@ -2,6 +2,7 @@
 import os
 
 from . import builtin as B
+from .runtime import TRUTH
 from .syntax import FOREIGN, Problem, parse
 
 
@@ -78,7 +79,7 @@ class Unit:
     def set_rule(self, shape, rule):
         """Check a `where` and make it a function. It sees the parts of the map and the pure built-ins, nothing else."""
         line, cond, _, _ = rule
-        cond = apart(cond, set(shape.fields) & (set(B.PURE) | set(B.EFFECT)))
+        cond = rule[1] = apart(cond, set(shape.fields) & (set(B.PURE) | set(B.EFFECT)))
         look = Checker(self, {k + OWN if k in B.PURE or k in B.EFFECT else k: f for k, f in shape.fields.items()})
         look.condition(cond, "a `where`")
         from .machine import Machine
@@ -90,7 +91,7 @@ class Unit:
             if depth < 0 or c == "," and not depth:
                 said = said[:i]
                 break
-        rule[3] = said.strip()
+        rule[3] = said.split(" by ")[0].split(" ?? ")[0].strip()
 
     def name_shapes(self, named):
         for spec, line in named:
@@ -128,6 +129,7 @@ class Function:
         self.params = [p[0] for p in self.specs]
         self.unit, self.code = unit, None
         self.native, self.calls = None, 0  # see hot.py
+        self.scan = None  # see facts.py
         self.arity = (sum(p[2] is None for p in self.specs), len(self.specs))
 
 
@@ -259,7 +261,6 @@ def infer(e, names, unit):
     return None
 
 
-TRUTH = {"list": "write `len(x) > 0`", "text": 'write `x != ""`', "map": "write `len(x) > 0`", "none": "write `x != none`", "number": "write `x != 0`"}
 
 
 REGEX = r"\\[dDwWsSbB]|\.[*+]|\[\^?\w-\w"  # what only a regular expression would contain

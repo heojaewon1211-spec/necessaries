@@ -1,12 +1,12 @@
 """Ground's built-in functions. PURE ones may be used anywhere; EFFECT ones only in `effect` functions."""
-import math  # noqa: F401  allowed without permission, so it must be the real one
+import math
 import os
 import posixpath
 import sys
 import time
 
 from . import permit
-from .syntax import Lazy, Problem
+from .basic import Lazy, Problem
 
 fnmatch, hashlib, json, re = map(Lazy, ("fnmatch", "hashlib", "json", "re"))
 PATTERNS = {}
@@ -88,6 +88,8 @@ def define(table, spec, optional=0, name=None):
                 if a.__class__ not in one:
                     wants(n, spec, (a,))
                 return f(a)
+        elif spec == "a" and not optional:
+            g = f
         elif len(spec) == 2 and not optional and ok[0] and ok[1]:
             one, two = ok
 
@@ -258,8 +260,29 @@ def no_number(word):
     raise ValueError(f"{word} is not a number")
 
 
+class Scanner:
+    """How Python's own JSON reader is set up, without the parts of `json` that take long to load."""
+    strict, object_hook, parse_float, parse_int, parse_constant, memo = True, None, float, int, staticmethod(no_number), {}
+
+    def __init__(self, hook):
+        self.object_pairs_hook = hook
+
+
+def scan(s, hook):
+    """The value, or an exception of any kind when there is something to look at more closely."""
+    from _json import make_scanner
+    v, end = make_scanner(Scanner(hook))(s, len(s) - len(s.lstrip(" \t\r\n")))
+    if s[end:].strip(" \t\r\n"):
+        raise ValueError
+    return v
+
+
 @pure("t")
 def json_parse(s):
+    try:
+        return scan(s, once)
+    except Exception:
+        pass  # `json` words the error
     try:
         return json.loads(s, object_pairs_hook=once, parse_constant=no_number)
     except (ValueError, RecursionError) as e:
@@ -290,6 +313,8 @@ def csv_parse(s, sep=","):
         raise Failure(f"csv_parse: line {rows.line_num}: {e}") from None
     if head is None:
         raise Failure("csv_parse: there is no header, the text is empty")
+    if not out:
+        raise Failure("csv_parse: there is a header but no rows", "when that is fine, write `... ?? []`")
     return out
 
 
@@ -306,11 +331,17 @@ def csv_text(rows, sep=","):
     return out.getvalue()
 
 
-def key_of(f, x, name):
-    k = f(x)
-    if kind(k) not in ("text", "number", "bool"):
+KEYS = (str, int, float, bool)
+
+
+def a_key(k, name):
+    if k.__class__ not in KEYS:
         raise bug(f"{name}: the key must be text, a number or true/false, got {kind(k)}")
     return k
+
+
+def keys_of(xs, f, name):
+    return [a_key(k, name) for k in [f(x) for x in xs]]
 
 
 @pure("l")
@@ -324,16 +355,15 @@ def only(xs):
 @pure("lf")
 def group_by(xs, f):
     out = {}
-    for x in xs:
-        out.setdefault(key_of(f, x, "group_by"), []).append(x)
+    for k, x in zip(keys_of(xs, f, "group_by"), xs):
+        out.setdefault(k, []).append(x)
     return out
 
 
 @pure("lf")
 def count_by(xs, f):
     out = {}
-    for x in xs:
-        k = key_of(f, x, "count_by")
+    for k in keys_of(xs, f, "count_by"):
         out[k] = out.get(k, 0) + 1
     return out
 
@@ -341,28 +371,28 @@ def count_by(xs, f):
 @pure("lf")
 def key_by(xs, f):
     out = {}
-    for x in xs:
-        k = key_of(f, x, "key_by")
+    for k, x in zip(keys_of(xs, f, "key_by"), xs):
         if k in out:
             raise Failure(f"key_by: two items have the key {sample(k)}: {sample(out[k])} and {sample(x)}", "when that is fine, use `group_by`")
         out[k] = x
     return out
 
 
+def ranked(name, pick, xs, ranks):
+    if not xs:
+        raise Failure(f"{name}: the list is empty")
+    try:
+        top = pick(ranks)
+    except TypeError:
+        raise bug(f"{name}: the values are of different kinds and have no order") from None
+    first = [x for x, r in zip(xs, ranks) if r == top]
+    if len(first) > 1:
+        raise Failure(f"{name}: {len(first)} items share {sample(top)}: {', '.join(sample(x) for x in first[:3])}", f"when any of them will do, write `sort(list, x -> key)[{-1 if name == 'max_by' else 0}]`")
+    return first[0]
+
+
 def best(name, pick):
-    def g(xs, f):
-        if not xs:
-            raise Failure(f"{name}: the list is empty")
-        ranks = [f(x) for x in xs]
-        try:
-            top = pick(ranks)
-        except TypeError:
-            raise bug(f"{name}: the values are of different kinds and have no order") from None
-        first = [x for x, r in zip(xs, ranks) if r == top]
-        if len(first) > 1:
-            raise Failure(f"{name}: {len(first)} items share {sample(top)}: {', '.join(sample(x) for x in first[:3])}", f"when any of them will do, write `sort(list, x -> key)[{-1 if name == 'max_by' else 0}]`")
-        return first[0]
-    define(PURE, "lf", 0, name)(g)
+    define(PURE, "lf", 0, name)(lambda xs, f: ranked(name, pick, xs, [f(x) for x in xs]))
 
 
 best("max_by", max)
@@ -592,7 +622,11 @@ def python(name):
     """Any importable Python function or constant, by dotted name."""
     import importlib
     import types
+    FOREIGN.append(name)
     permit.ask_python(name)
+    if sys.flags.no_site and "site" not in sys.modules:  # bin/ground starts without the installed packages
+        import site
+        site.main()
     parts = name.split(".")
     for cut in range(len(parts), 0, -1):
         try:
@@ -624,6 +658,7 @@ def python(name):
 
 
 ARGS = []
+FOREIGN = []  # Python functions that were asked for
 effect("", name="args")(lambda: list(ARGS))
 
 
@@ -796,8 +831,8 @@ def quick(spec):
             if v.__class__ is list:
                 return [one(x) for x in v]
             raise Unusual
-    elif fields is not None and not spec.rules:
-        parts = [(k, quick(f)) for k, f in fields.items()]
+    elif fields is not None:
+        parts, rules = [(k, quick(f)) for k, f in fields.items()], spec.rules
 
         def go(v):
             if v.__class__ is not dict:
@@ -808,6 +843,9 @@ def quick(spec):
                     out[k] = one(v[k])
             except KeyError:
                 raise Unusual from None
+            for rule in rules:
+                if rule[2](out) is not True:
+                    raise Unusual
             return out
     else:
         def go(v):
@@ -874,3 +912,104 @@ def convert(v, spec, at=""):
             keeps_rule(out, spec, at or "the value")
         return out
     return v
+
+
+def column(spec, cells):
+    """Convert one column of texts at once. Raises Unusual when anything about it needs a closer look."""
+    if spec.base == "any" or spec.base == "text" and spec.plain():
+        return cells
+    if spec.base == "number" and not spec.optional:
+        if "_" in "".join(cells):
+            raise Unusual
+        try:
+            out = list(map(int, cells))
+        except ValueError:
+            pass
+        else:
+            if spec.low is not None and min(out) < spec.low or spec.high is not None and max(out) > spec.high:
+                raise Unusual
+            return out
+    one = quick(spec)
+    if spec.base == "text" and not spec.optional:  # certain texts, dates, times: every different one needs a look only once
+        if all(one(c) == c for c in set(cells)):
+            return cells
+        raise Unusual
+    return [one(c) for c in cells]
+
+
+def from_json(name, spec, a):
+    """`read_json(...) as [Row]` and `json_parse(...) as [Row]` in one go."""
+    if a.__class__ is str:
+        s = read(a) if name == "read_json" else a
+        try:
+            v = scan(s, None)
+            keys = s.count(":")
+            # Every `:` belongs to a key, and none of the keys is missing: so no key was there twice.
+            if v and s.count('":') == keys == sum(map(len, v)) == len(v) * len(spec.item.fields) and all(f.base in ("text", "number", "bool") for f in spec.item.fields.values()):
+                return fresh(v, spec)
+        except Exception:
+            pass
+        if name == "json_parse":
+            return fresh(json_parse(s), spec)
+    return fresh((EFFECT.get(name) or PURE[name])(a), spec)
+
+
+def fresh(v, spec):
+    """`as` for a list of maps that nothing else holds yet, column by column. It is only looked at, not copied."""
+    try:
+        item = spec.item
+        if v.__class__ is not list or not v or set(map(type, v)) != {dict}:
+            raise Unusual
+        table = {}
+        for name, part in item.fields.items():
+            cells = table[name] = [x[name] for x in v]
+            kinds = set(map(type, cells))
+            if part.optional:
+                raise Unusual
+            if part.base == "number" and kinds <= {int, float} and (part.form != "int" or kinds == {int}):
+                if part.low is not None and not min(cells) >= part.low or part.high is not None and not max(cells) <= part.high:
+                    raise Unusual
+            elif part.base == "text" and kinds == {str}:
+                if not part.plain() and column(part, cells) is not cells:
+                    raise Unusual
+            elif part.base != "any" and not (part.base == "bool" and kinds == {bool}):
+                raise Unusual
+        if spec.key and len(set(table[spec.key])) != len(v) or not all(r is True for _, _, holds, _ in item.rules for r in map(holds.direct, *table.values())):
+            raise Unusual
+        return v
+    except Exception:
+        return read_as(v, spec)
+
+
+def columns(s, sep, spec):
+    from _csv import reader  # `csv` itself loads much that is not needed here
+    rows = list(reader(s.lstrip("\ufeff").splitlines(True), delimiter=sep, strict=True))
+    head, item = [h.strip() for h in rows[0]] if rows else [], spec.item
+    if len(rows) < 2 or len(set(head)) != len(head) or set(map(len, rows)) != {len(head)} or len(head) == 1 or not item.fields.keys() <= set(head):
+        raise Unusual
+    del rows[0]
+    table = dict(zip(head, zip(*rows)))
+    for name, part in item.fields.items():
+        table[name] = column(part, table[name])
+    if spec.key and len(set(table[spec.key])) != len(rows):
+        raise Unusual
+    for _, _, holds, _ in item.rules:
+        if not all(r is True for r in map(holds.direct, *(table[n] for n in item.fields))):
+            raise Unusual
+    names = [f"c{i}" for i in range(len(head))]
+    row = ", ".join(f"{h!r}: {n}" for h, n in zip(head, names))  # a written-out map is made twice as fast
+    return eval(f"lambda rows: [{{{row}}} for {', '.join(names)} in rows]", {})(zip(*table.values()))
+
+
+def table(name, spec, *args):
+    """`read_csv(...) as [Row]` and `csv_parse(...) as [Row]` in one go. Whatever is unusual takes the
+    ordinary way, which knows how to word the error."""
+    a, sep = args[0], args[1] if len(args) > 1 else ","
+    if a.__class__ is not str or sep.__class__ is not str or len(sep) != 1:
+        return read_as((EFFECT.get(name) or PURE[name])(*args), spec)
+    s = read(a) if name == "read_csv" else a
+    try:
+        return columns(s, sep, spec)
+    except Exception:
+        pass
+    return read_as(about(a, csv_parse, s, sep) if name == "read_csv" else csv_parse(s, sep), spec)

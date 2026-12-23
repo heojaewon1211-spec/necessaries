@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lang/ground.py\" run --allow-run=git --allow-write=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/ground-state\" \"${CLAUDE_PLUGIN_ROOT}/tools/start.gnd\"",
+            "command": "python3 -S \"${CLAUDE_PLUGIN_ROOT}/lang/ground.py\" run --allow-run=git --allow-write=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/ground-state\" \"${CLAUDE_PLUGIN_ROOT}/tools/start.gnd\"",
             "timeout": 15
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lang/ground.py\" run --allow-run=git --allow-write=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/ground-state\" \"${CLAUDE_PLUGIN_ROOT}/tools/after_tool.gnd\"",
+            "command": "python3 -S \"${CLAUDE_PLUGIN_ROOT}/lang/ground.py\" run --allow-run=git --allow-write=\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/ground-state\" \"${CLAUDE_PLUGIN_ROOT}/tools/after_tool.gnd\"",
             "timeout": 15
           }
         ]

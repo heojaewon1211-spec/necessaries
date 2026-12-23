@@ -6,7 +6,8 @@ import sys
 from . import builtin as B
 from . import hot
 from .builtin import Failure, bug, kind, text
-from .check import TRUTH, Function, arrange, function, near, target
+from .check import Function, arrange, function, target
+from .runtime import BINARY, DEFAULT, boolean, index, keep_promise, put, render, rounds, too_long
 from .syntax import Problem
 
 SHOW_DEFAULT = 200
@@ -68,9 +69,6 @@ class Continue(Jump):
     pass
 
 
-DEFAULT = object()  # stands for an argument left to its default
-
-
 def changed(body):
     """Names a block may change, so that they carry the guess that decided whether it ran."""
     out = set()
@@ -113,115 +111,6 @@ def mark(fr, names, why):
         for n in names:
             if n in fr:
                 fr[n] = wrap(fr[n], why)
-
-
-def rounds(n):
-    if n.__class__ is not int and n.__class__ is not float:
-        raise bug(f"`upto` needs a number, got {kind(n)}")
-    return n
-
-
-def render(v, limit):
-    """The lines `show` prints. It always admits to what it leaves out."""
-    rounds(limit)
-    if v.__class__ is str and "\n" not in v and limit > 0:
-        return [v], 1
-    rows = [text(x) for x in v] if isinstance(v, list) else [text(v)]
-    rows = [r for row in rows for r in (row.split("\n") if row else [""])]
-    return rows[:max(0, int(limit))], len(rows)
-
-
-def equal(a, b):
-    ka, kb = kind(a), kind(b)
-    if ka != kb and "none" not in (ka, kb):
-        raise bug(f"comparing {ka} with {kb} is always false", "convert one side: `number(x)` or `text(x)`")
-    return a == b
-
-
-def less(op, a, b):
-    if kind(a) != kind(b) or kind(a) not in ("number", "text"):
-        raise bug(f"cannot order {kind(a)} and {kind(b)}")
-    return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
-
-
-def arith(op, a, b):
-    ka, kb = kind(a), kind(b)
-    if op == "+" and ka == kb and ka in ("text", "list", "number"):
-        return a + b
-    if ka != "number" or kb != "number":
-        raise bug(f"cannot compute {ka} {op} {kb}", 'to build text write "{a} and {b}"' if "text" in (ka, kb) else None)
-    if op in ("/", "//", "%") and b == 0:
-        raise Failure("division by zero")
-    return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b, "//": lambda: a // b, "%": lambda: a % b}[op]()
-
-
-def inside(a, b):
-    kb = kind(b)
-    if kb == "map" and kind(a) in ("list", "map"):
-        raise bug(f"a map key cannot be a {kind(a)}")
-    if kb == "map" or kb == "list":
-        return a in b
-    if kb == "text" and kind(a) == "text":
-        return a in b
-    raise bug(f"cannot look for {kind(a)} in {kb}")
-
-
-def match(a, b):
-    if kind(a) != "text" or kind(b) != "text":
-        raise bug(f"`matches` needs text on both sides, got {kind(a)} and {kind(b)}")
-    return bool(B.rx(b).search(a))
-
-
-BINARY = {"==": equal, "!=": lambda a, b: not equal(a, b), "in": inside, "matches": match}
-for _op in ("<", "<=", ">", ">="):
-    BINARY[_op] = lambda a, b, op=_op: less(op, a, b)
-for _op in ("+", "-", "*", "/", "//", "%"):
-    BINARY[_op] = lambda a, b, op=_op: arith(op, a, b)
-
-
-def index(c, i):
-    if c.__class__ is list and i.__class__ is int and -len(c) <= i < len(c):
-        return c[i]
-    k = kind(c)
-    if k == "map":
-        if kind(i) in ("list", "map"):
-            raise bug(f"a map key cannot be a {kind(i)}")
-        if i in c:
-            return c[i]
-        raise Failure(f"the map has no key {text(i)!r}; it has: {', '.join(map(str, list(c)[:12])) or 'nothing'}", near(str(i), c) or "handle the missing case: `m.key ?? default`")
-    if k in ("list", "text"):
-        if kind(i) != "number" or i != int(i):
-            raise bug(f"a {k} is indexed by a whole number, got {kind(i)}")
-        if -len(c) <= i < len(c):
-            return c[int(i)]
-        raise Failure(f"index {i} is outside the {k} of length {len(c)}")
-    raise bug(f"cannot look inside {k}")
-
-
-def put(c, i, v):
-    if c.__class__ is dict:
-        if kind(i) in ("list", "map"):
-            raise bug(f"a map key cannot be a {kind(i)}")
-    elif c.__class__ is list:
-        index(c, i)
-    else:
-        raise bug(f"cannot assign inside {kind(c)}")
-    c[i] = v
-
-
-def boolean(v, what):
-    if v is True or v is False:
-        return v
-    raise bug(f"{what} must be true or false, got {kind(v)}", TRUTH.get(kind(v)))
-
-
-def keep_promise(kept, result, line, unit=None):
-    if not kept:
-        raise Problem("ensures", f"this promise does not hold for the result {text(result)[:60]}", line, "correct the function, or the promise if that is what is wrong", unit)
-
-
-def too_long(most):
-    return Problem("limit", f"the loop is still going after its limit of {most} rounds", None, "the condition may never become false; if it is right, raise `upto`")
 
 
 class Machine:

@@ -24,7 +24,7 @@ def commands():
     for d in os.listdir(os.path.join(ROOT, "skills")):
         with open(os.path.join(ROOT, "skills", d, "SKILL.md"), encoding="utf-8") as f:
             texts.append(f.read())
-    return {m[2]: m[1] for t in texts for m in re.finditer(r'(python3 "[^"\n]*" run [^\n]*/tools/(\w+)\.gnd")', t)}
+    return {m[2]: m[1] for t in texts for m in re.finditer(r'(python3 -S "[^"\n]*" run [^\n]*/tools/(\w+)\.gnd")', t)}
 
 
 COMMANDS = commands()

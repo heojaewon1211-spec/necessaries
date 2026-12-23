@@ -1,94 +1,10 @@
 """Turns checked Ground units into one Python module. Used for programs without `guess`; machine.py is the
 reference for what the result must do. Every Python line remembers its Ground line, so errors point home."""
-import sys
-
 from . import builtin as B
-from .builtin import Failure, bug, kind, text
-from .check import Function, arrange, function, infer, target
-from .machine import DEFAULT, arith, boolean, equal, index, inside, keep_promise, less, match, put, render, rounds, too_long
-from .syntax import Problem
-
-FILE = "<ground>"
-
-
-def call(f, *args):
-    """A call whose function is only known while running."""
-    if not callable(f):
-        raise bug(f"{kind(f)} cannot be called")
-    lo = hi = None
-    if hasattr(f, "arity"):
-        lo, hi = f.arity
-    elif hasattr(f, "__code__"):
-        lo = hi = f.__code__.co_argcount
-    if lo is not None and not lo <= len(args) <= hi:
-        raise bug(f"this function takes {hi} argument(s), got {len(args)}")
-    return f(*args)
-
-
-def fallback(a, b):
-    try:
-        return a()
-    except Failure:
-        return b()
-
-
-def attempt(a):
-    try:
-        return {"ok": True, "value": a(), "reason": ""}
-    except Failure as p:
-        return {"ok": False, "value": None, "reason": p.message}
-
-
-def settle(v, proof):
-    if proof is None or proof is False or proof in ("", [], {}):
-        raise Failure("the evidence for `settle` is empty")
-    return v
-
-
-def one(xs):
-    if xs.__class__ is list:
-        return xs[:]
-    if xs.__class__ is dict:
-        raise bug("looping over a map needs two names", "write `for key, value in m`, or `for key in keys(m)`")
-    raise bug(f"`for` needs a list or a map, got {kind(xs)}", 'for text use `lines(x)` or `split(x, "")`' if xs.__class__ is str else None)
-
-
-def two(xs):
-    if xs.__class__ is dict:
-        return list(xs.items())
-    return list(enumerate(one(xs)))
-
-
-def counting(a, b=None):
-    B.wants("range", "nn", (a, 0 if b is None else b))
-    return range(int(a)) if b is None else range(int(a), int(b))
-
-
-def show(v, limit):
-    shown, total = render(v, limit)
-    sys.stdout.write("\n".join(shown) + "\n" if shown else "")
-    if total > len(shown):
-        sys.stdout.write(f"... {total - len(shown)} of {total} lines not shown\n")
-
-
-def failed(message):
-    raise Failure(text(message))
-
-
-def not_list(name, v):
-    raise bug(f"{name}: argument 1 must be list, got {kind(v)}")
-
-
-def truth(v, name):
-    if v is True or v is False:
-        return v
-    raise bug(f"{name}: the function must return true or false, got {kind(v)}")
-
-
-RUNTIME = {"_call": call, "_fallback": fallback, "_attempt": attempt, "_settle": settle, "_put": put, "_one": one, "_two": two,
-           "_range": counting, "_show": show, "_failed": failed, "_not_list": not_list, "_truth": truth, "_text": text, "_bool": boolean,
-           "_eq": equal, "_less": less, "_arith": arith, "_in": inside, "_match": match, "_index": index, "_check": B.check_kind, "_as": B.read_as, "_promise": keep_promise,
-           "_too_long": too_long, "_rounds": rounds, "_D": DEFAULT, "_NUM": (int, float), "_SIZED": (str, list, dict)}
+from .check import OWN, Function, arrange, declared, function, infer, target
+from .facts import Facts, Whole, base
+from .runtime import FILE, RUNTIME, Pattern, explain, give_rule
+from .syntax import Kind
 
 
 def names_in(node, out):
@@ -104,18 +20,49 @@ def names_in(node, out):
     return out
 
 
+def own_names(f):
+    out = set(f.params)
+    declared(f.body, out)
+    return out
+
+
+def item_kind(name):
+    """The kind of everything in the list that a built-in gives back, when it is always the same."""
+    return "number" if name == "range" else "text" if name in ("lines", "split", "files", "args") else None
+
+
+def flat(body):
+    """Every statement, the inner ones too."""
+    for s in body:
+        yield s
+        if s[0] == "if":
+            for _, b in s[2]:
+                yield from flat(b)
+            yield from flat(s[3])
+        elif s[0] in ("for", "while"):
+            yield from flat(s[4])
+
+
 class Compiler:
     def __init__(self, main, examples=False, only=None):
-        self.space = dict(RUNTIME)
+        self.space, self.consts, self.rules = dict(RUNTIME), {}, []
+        self.facts = None      # what is known about the variables of the body being built
+        self.straight = False  # is this expression evaluated exactly once, before anything of its statement took effect?
+        self.risky = {}        # Python line -> the unguarded list accesses on it, see runtime.lost
+        self.pending = []
         self.space.update({"b_" + n: f for t in (B.PURE, B.EFFECT) for n, f in t.items()})
         self.code, self.lines, self.pad = [], [], 1
         self.units, self.tests, self.count = [], [], 0
         self.collect(main)
         self.main = main
         self.built = [f for u in self.units for f in u.own] if only is None else only
+        self.whole = None
+        if only is None and not examples and len(self.built) < 150:  # an example or the interpreter may call a function with anything
+            self.whole = Whole(self.units, {u: self.outside(u) for u in self.units}).facts
         for f in self.built:
             self.function(f, f.unit)
         if only is not None:
+            self.write_rules()
             return
         for u in self.units:
             self.top(u, examples)
@@ -125,6 +72,10 @@ class Compiler:
                     for line, want_call, want in f.examples:
                         self.tests.append((u, f, line, want is not None))
                         self.example(u, line, want_call, want)
+        self.write_rules()
+
+    def outside(self, u):
+        return u.open if u is self.main else {s[2] for s in u.body if s[0] == "let"}
 
     def collect(self, unit):
         for lib in unit.libs:
@@ -141,6 +92,8 @@ class Compiler:
     # -- output
     def emit(self, line, source):
         self.code.append("    " * self.pad + source)
+        self.risky[len(self.code)] = self.pending
+        self.pending = []
         self.lines.append((self.unit, line))
 
     def temp(self):
@@ -149,12 +102,37 @@ class Compiler:
 
     def const(self, value):
         self.count += 1
-        self.space[f"_c{self.count}"] = value
-        return f"_c{self.count}"
+        if value.__class__ is Pattern:  # one for each pattern, so that they share what they found
+            for name, known in self.consts.items():
+                if known.__class__ is Pattern and known.source == value.source:
+                    return name
+        name = f"_c{self.count}"
+        self.space[name] = self.consts[name] = value
+        self.find_rules(value, set())
+        return name
+
+    def find_rules(self, spec, seen):
+        if isinstance(spec, Kind) and id(spec) not in seen:
+            seen.add(id(spec))
+            self.rules += [(rule, spec.fields) for rule in spec.rules if all(rule is not r for r, _ in self.rules)]
+            for part in (spec.item, *(spec.fields or {}).values()):
+                self.find_rules(part, seen)
+
+    def write_rules(self):
+        """Every `where` becomes a function of the parts."""
+        self.ruled = []
+        for n, (rule, fields) in enumerate(self.rules):
+            self.begin(self.units[0], None, rule[0], f"def rule{n}({', '.join(f'a{i}' for i in range(len(fields)))}):")
+            for i, (name, f) in enumerate(fields.items()):
+                for own in (name, name + OWN):
+                    self.where[own], self.kinds[own] = f"a{i}", f.known()
+            self.emit(rule[0], f"return {self.expr(rule[1])}")
+            self.ruled.append((rule, f"rule{n}", tuple(fields)))
 
     # -- scopes: self.where maps a Ground name to its Python name, self.kinds to its kind if that never changes
     def begin(self, unit, fn, line, source):
         self.unit, self.fn, self.where, self.kinds, self.mixed_now = unit, fn, {}, {}, False
+        self.facts, self.straight, self.pending = None, False, []
         self.pad = 0
         self.emit(line, source)
         self.pad = 1
@@ -184,9 +162,12 @@ class Compiler:
         return f"g{owner.id}_{name}"
 
     def function(self, f, u):
+        again, facts = self.repeats(f), self.whole[f].finish() if self.whole else Facts(u, f.body, f)
+
         def build():
             args = ", ".join(f"v_{p}" + ("=_D" if d else "") for p, _, d in f.specs)
             self.begin(u, f, f.line, f"def f{u.id}_{f.name}({args}):")
+            self.facts = facts
             for p, spec, default in f.specs:
                 if default:
                     self.emit(f.line, f"if v_{p} is _D: v_{p} = {self.expr(default)}")
@@ -201,6 +182,27 @@ class Compiler:
             elif not f.body:
                 self.emit(f.line, "pass")
         self.settle_kinds(build)
+        if again:
+            self.pad = 0
+            self.emit(f.line, f"f{u.id}_{f.name} = _recall(f{u.id}_{f.name}, {len(f.params)})")
+
+    def repeats(self, f):
+        """Is this a pure function that calls itself at least twice and reads nothing that can change?"""
+        def count(node):
+            if not isinstance(node, (tuple, list)):
+                return 0
+            return (len(node) == 4 and node[0] == "call" and node[2] == ("name", node[2][1], f.name)) + sum(map(count, node))
+
+        def alone(g, seen):
+            if g.effect or g.unit.fns.get(g.name) is not g:
+                return False
+            seen.add(g.name)
+            for n in names_in([g.body, g.specs], set()) - own_names(g):
+                h = function(n, g.unit)
+                if h is None or isinstance(h, Function) and n not in seen and not alone(h, seen):
+                    return False
+            return True
+        return bool(f.params) and not any(d for _, _, d in f.specs) and count(f.body) > 1 and alone(f, set())
 
     def check(self, line, name, spec, what):
         test = {"text": f"{name}.__class__ is not str", "number": f"{name}.__class__ not in _NUM", "bool": f"{name}.__class__ is not bool",
@@ -209,8 +211,11 @@ class Compiler:
         self.emit(line, f"if {test}: _check({name}, {self.const(spec)}, {what!r})")
 
     def top(self, u, only_constants):
+        facts = self.whole[u].finish() if self.whole else Facts(u, [s for s in u.body if s[0] not in ("fn", "use")], None, self.outside(u))
+
         def build():
             self.begin(u, None, 1, f"def main{u.id}():")
+            self.facts = None if only_constants else facts
             shared = sorted(u.open if u is self.main else {s[2] for s in u.body if s[0] == "let"})
             if only_constants:
                 shared = sorted({s[2] for s in u.body if s[0] == "let"})
@@ -265,11 +270,79 @@ class Compiler:
         self.learn(name, known)
         return self.where[name]
 
+    def type(self, e):
+        return self.facts.of(e) if self.facts else None
+
     def infer(self, e):
-        return infer(e, self.kinds, self.unit)
+        return base(self.type(e)) or infer(e, self.kinds, self.unit)
+
+    def is_int(self, e):
+        return self.type(e) == "int"
+
+    def still(self, e):
+        """Does this only read? Then what an unguarded access saw can be looked at again after it failed."""
+        if isinstance(e, tuple) and e:
+            if e[0] == "lit":
+                return True
+            if e[0] == "call":
+                name, _ = target(e, self.unit)
+                if not name or name == "push" or isinstance(function(name, self.unit), Function):
+                    return False
+        return not isinstance(e, (tuple, list)) or all(map(self.still, e))
+
+    def simple(self, e):
+        """An expression that can be evaluated twice: names, constants, whole-number arithmetic and unguarded accesses."""
+        if e[0] == "name":
+            return e[2] in self.where
+        if e[0] == "lit":
+            return True
+        if e[0] == "bin":
+            return e[2] in ("+", "-", "*") and self.is_int(e[3]) and self.is_int(e[4]) and self.simple(e[3]) and self.simple(e[4])
+        return e[0] == "index" and self.direct(e)
+
+    def listed(self, e):
+        t = self.type(e)
+        return t.__class__ is tuple and t[0] == "list"
+
+    def fixed(self, seq, name, body):
+        """`for d in [[1, 0], [0, 1]]` where d is only looked into: Python keeps such a table ready instead of making it each time."""
+        def row(e):
+            return e[0] == "list" and e[2] and all(x[0] == "lit" or self.minus(x) for x in e[2])
+
+        def inside(e):
+            if isinstance(e, tuple) and len(e) == 3 and e[0] == "name":
+                return e[2] != name
+            if isinstance(e, tuple) and len(e) == 4 and e[0] == "index" and e[2][0] == "name":
+                return inside(e[3])
+            return not isinstance(e, (tuple, list)) or all(map(inside, e))
+        if self.facts and self.fn and self.facts.calm and seq[2] and all(map(row, seq[2])) and self.listed(("name", 0, name)) and inside(body) and all(s[0] != "set" or s[2][0] == "name" or s[2][2] != ("name", s[2][1], name) for s in flat(body)):
+            return "(" + "".join("(" + "".join(self.expr(x) + ", " for x in e[2]) + "), " for e in seq[2]) + ")"
+        return None
+
+    def counted(self, args):
+        """`range(...)` where it is only gone through."""
+        parts, tests = [], []
+        for a in args:
+            x = self.expr(a)
+            if self.is_int(a):
+                parts.append(x)
+            else:
+                t = self.temp()
+                tests.append(f"({t} := {x}).__class__ is int")
+                parts.append(t)
+        if len(tests) > 1 or tests and not all(self.simple(a) for a in args if self.is_int(a)):
+            return f"_range({', '.join(self.expr(a) for a in args)})"
+        plain = f"range({', '.join(parts)})"
+        return f"({plain} if {tests[0]} else _range({', '.join(parts)}))" if tests else plain
+
+    def direct(self, e):
+        """Can `list[i]` be left to Python, which only fails when i is outside? runtime.lost words that failure."""
+        t = self.type(e[2])
+        return self.straight and t.__class__ is tuple and t[0] == "list" and self.is_int(e[3]) and self.simple(e[2]) and self.simple(e[3])
 
     def stmt(self, s):
         k, line = s[0], s[1]
+        self.straight = k in ("let", "set", "return", "require", "show", "for", "expr") and self.facts is not None and (k != "return" or len(s) == 3) and self.still(s[2:4])
         if k == "let":
             value, known = self.expr(s[3]), self.infer(s[3])
             self.emit(line, f"{self.bind(s[2], known)} = {value}")
@@ -280,9 +353,28 @@ class Compiler:
                 self.learn(e[2], self.infer(s[3]))
                 self.emit(line, f"{self.python_name(e[2])} = {value}")
             else:
-                self.emit(line, f"_put({self.expr(e[2])}, {self.expr(e[3]) if e[0] == 'index' else repr(e[3])}, {value})")
+                into, key = self.type(e[2]), e[3] if e[0] == "index" else ("lit", line, e[3])
+                if e[2][0] == "name" and into.__class__ is tuple and into[0] != "list" and self.type(key) in ("text", "int"):
+                    a, i = self.expr(e[2]), self.expr(key)
+                    if key[0] == "lit" or key[0] == "name":
+                        self.emit(line, f"{a}[{i}] = {value}")
+                    else:
+                        t = self.temp()
+                        self.emit(line, f"{t} = {i}; {a}[{t}] = {value}")
+                    return
+                if e[2][0] == "name" and into.__class__ is tuple and self.simple(key) and self.still(s[3]):
+                    a, i = self.expr(e[2]), self.expr(key)
+                    if self.direct(("index", line, e[2], key)) and "[" not in i:
+                        self.pending.append((a, i))
+                        self.emit(line, f"{a}[{i}] = {value}")
+                        return
+                t, i, v = self.temp(), self.temp(), self.temp()
+                self.emit(line, f"{t} = {self.expr(e[2])}; {i} = {self.expr(e[3]) if e[0] == 'index' else repr(e[3])}; {v} = {value}")
+                self.emit(line, f"if {t}.__class__ is dict and {i}.__class__ is str: {t}[{i}] = {v}")
+                self.emit(line, f"else: _put({t}, {i}, {v})")
         elif k == "if":
             for i, (cond, body) in enumerate(s[2]):
+                self.straight = self.facts is not None and self.still(cond)
                 self.emit(line if i == 0 else cond[1], f"{'elif' if i else 'if'} {self.cond(cond, 'an `if` condition')}:")
                 self.nest(body, line)
             if s[3]:
@@ -292,20 +384,30 @@ class Compiler:
             names, seq = s[2], s[3]
             fname, args = target(seq, self.unit) if seq[0] == "call" else (None, None)
             if len(names) == 1 and fname == "range":
-                source, known = f"_range({', '.join(self.expr(a) for a in args)})", "number"
+                source, known = self.counted(args), "number"
+            elif len(names) == 1 and seq[0] == "list":
+                source, known = self.fixed(seq, names[0], s[4]) or self.expr(seq), None
+            elif len(names) == 1 and seq[0] == "call" and self.listed(seq) and fname in ("lines", "split", "keys", "values", "sort", "filter", "map", "unique", "reverse", "match_all"):
+                source, known = self.expr(seq), None  # nobody else holds this list
             else:
-                source, known = f"{'_one' if len(names) == 1 else '_two'}({self.expr(seq)})", None
+                source, known = f"{'_one' if len(names) == 1 else '_two'}({self.expr(seq)})", item_kind(fname) if len(names) == 1 else None
             self.emit(line, f"for {', '.join(self.bind(n, known) for n in names)} in {source}:")
             self.nest(s[4], line)
         elif k == "while":
-            most, n = self.temp(), self.temp()
-            self.emit(line, f"{most} = _rounds({self.expr(s[3])}); {n} = 0")
-            self.emit(line, f"while {self.cond(s[2], 'a `while` condition')}:")
+            most = self.temp()
+            self.emit(line, f"{most} = {self.expr(s[3])}")
+            self.straight = self.facts is not None and self.still(s[2])
+            self.emit(line, f"for {self.temp()} in _rounds({most}):")
             self.pad += 1
-            self.emit(line, f"if {n} >= {most}: raise _too_long({most})")
-            self.emit(line, f"{n} += 1")
+            straight = self.straight
+            self.emit(line, f"if not {self.cond(s[2], 'a `while` condition')}: break")
             self.pad -= 1
             self.nest(s[4], line)
+            self.straight = straight
+            self.emit(line, "else:")
+            self.pad += 1
+            self.emit(line, f"if {self.cond(s[2], 'a `while` condition')}: raise _too_long({most})")
+            self.pad -= 1
         elif k == "return":
             value = self.expr(s[2])
             if len(s) > 3:
@@ -326,11 +428,21 @@ class Compiler:
         elif k == "require":
             self.emit(line, f"if not {self.cond(s[2], 'a `require` condition')}: _failed({self.expr(s[3])})")
         else:
-            self.emit(line, self.expr(s[2]))
+            e = s[2]
+            if e[0] == "call" and target(e, self.unit)[0] == "push" and function("push", self.unit) is B.PURE["push"]:
+                args = target(e, self.unit)[1]
+                into = self.type(args[0])
+                if into.__class__ is tuple and into[0] == "list" and args[0][0] == "name":
+                    self.emit(line, f"{self.expr(args[0])}.append({self.expr(args[1])})")
+                    return
+            self.emit(line, self.expr(e))
 
     # -- expressions
     def cond(self, e, what):
-        return self.expr(e) if self.infer(e) == "bool" else f"_bool({self.expr(e)}, {what!r})"
+        if self.infer(e) == "bool":
+            return self.expr(e)
+        t = self.temp()
+        return f"(({t} := {self.expr(e)}) is True or {t} is not False and _bool({t}, {what!r}))"
 
     def expr(self, e):
         return getattr(self, "e_" + e[0])(e)
@@ -345,7 +457,9 @@ class Compiler:
         return "b_" + e[2] if f else self.python_name(e[2])
 
     def e_text(self, e):
-        return "''.join((" + "".join((repr(p) if isinstance(p, str) else self.expr(p) if self.infer(p) == "text" else f"_text({self.expr(p)})") + ", " for p in e[2]) + "))"
+        form = "".join(p.replace("%", "%%") if isinstance(p, str) else "%s" for p in e[2])
+        parts = [self.expr(p) if self.infer(p) in ("text", "number") else f"_text({self.expr(p)})" for p in e[2] if not isinstance(p, str)]
+        return f"({form!r} % ({', '.join(parts)}{',' if parts else ''}))"  # Python turns this into its fastest form
 
     def e_list(self, e):
         return "[" + ", ".join(self.expr(x) for x in e[2]) + "]"
@@ -354,18 +468,25 @@ class Compiler:
         return "{" + ", ".join(f"{self.expr(a)}: {self.expr(b)}" for a, b in e[2]) + "}"
 
     def e_logic(self, e):
-        return f"({self.cond(e[3], f'the left side of `{e[2]}`')} {e[2]} {self.cond(e[4], f'the right side of `{e[2]}`')})"
+        return f"({self.cond(e[3], f'the left side of `{e[2]}`')} {e[2]} {self.aside(lambda: self.cond(e[4], f'the right side of `{e[2]}`'))})"
 
     def e_not(self, e):
         return f"(not {self.cond(e[2], 'the value after `not`')})"
 
     def e_ifx(self, e):
-        return f"({self.expr(e[3])} if {self.cond(e[2], 'an `if` condition')} else {self.expr(e[4])})"
+        cond = self.cond(e[2], "an `if` condition")
+        return self.aside(lambda: f"({self.expr(e[3])} if {cond} else {self.expr(e[4])})")
 
     def e_try(self, e):
-        return f"_attempt(lambda: {self.expr(e[2])})"
+        return self.aside(lambda: f"_attempt(lambda: {self.expr(e[2])})")
 
     def e_as(self, e):
+        if e[2][0] == "call" and e[3].item and e[3].item.fields and not e[3].optional:
+            name, args = target(e[2], self.unit)
+            if name in ("read_json", "json_parse") and function(name, self.unit) in (B.PURE.get(name), B.EFFECT.get(name)):
+                return f"_json({name!r}, {self.const(e[3])}, {self.expr(args[0])})"
+            if name in ("read_csv", "csv_parse") and function(name, self.unit) in (B.PURE.get(name), B.EFFECT.get(name)):
+                return f"_table({name!r}, {self.const(e[3])}, {', '.join(self.expr(a) for a in arrange(function(name, self.unit), args))})"
         return f"_as({self.expr(e[2])}, {self.const(e[3])})"
 
     def e_check(self, e):
@@ -375,7 +496,19 @@ class Compiler:
         return f"_settle({self.expr(e[2])}, {self.expr(e[3])})"
 
     def e_fallback(self, e):
+        return self.aside(lambda: self.fallback(e))
+
+    def fallback(self, e):
         left, right = e[2], self.expr(e[3])
+        if left[0] in ("index", "field"):
+            t = self.type(left[2])
+            key = left[3] if left[0] == "index" else ("lit", left[1], left[3])
+            if t.__class__ is tuple and t[0] != "list" and self.simple(left[2]) and self.simple(key) and self.type(key) in ("text", "int"):
+                a, k = self.expr(left[2]), self.expr(key)
+                return f"({a}[{k}] if {k} in {a} else {right})"
+            if t.__class__ is tuple and t[0] != "list" and self.simple(left[2]) and key[0] == "index" and self.type(key) in ("text", "int") and self.listed(key[2]) and self.simple(key[2]) and self.simple(key[3]):
+                a, xs, i, k = self.expr(left[2]), self.expr(key[2]), self.expr(key[3]), self.temp()
+                return f"({a}[{k}] if -len({xs}) <= {i} < len({xs}) and ({k} := {xs}[{i}]) in {a} else {right})"
         # m.key ?? default, the common case, needs no exception
         if left[0] in ("index", "field") and left[2][0] == "name" and (left[0] == "field" or left[3][0] == "lit"):
             t, key = self.temp(), repr(left[3]) if left[0] == "field" else self.expr(left[3])
@@ -383,16 +516,26 @@ class Compiler:
                 return f"({t}[{key}] if ({t} := {self.expr(left[2])}).__class__ is dict and {key} in {t} else {right} if {t}.__class__ is dict else _index({t}, {key}))"
         return f"_fallback(lambda: {self.expr(left)}, lambda: {right})"
 
+    def minus(self, e):
+        """`-1` is read as `0 - 1`."""
+        return e[0] == "bin" and e[2] == "-" and e[3][0] == e[4][0] == "lit" and e[3][2] == 0 and e[4][2].__class__ is int
+
     def e_bin(self, e):
+        if self.minus(e):
+            return f"(-{e[4][2]})"
         op, left, right = e[2:]
         ka, kb = self.infer(left), self.infer(right)
         a, b = self.expr(left), self.expr(right)
         small = right[0] == "lit" and right[2].__class__ is int
         if op == "matches":
+            if right[0] == "lit" and ka == "text":
+                return f"({self.const(Pattern(right[2]))}.search({a}) is not None)"
             if right[0] == "lit":
-                rx, t = self.const(B.rx(right[2])), self.temp()
+                rx, t = self.const(Pattern(right[2])), self.temp()
                 return f"({rx}.search({t}) is not None if ({t} := {a}).__class__ is str else _match({t}, {b}))"
             return f"_match({a}, {b})"
+        if op == "in" and (self.listed(right) or kb == "map" and ka in ("text", "number", "bool")):
+            return f"({a} in {b})"
         if op == "in":
             return f"({a} in {b})" if kb == "text" and ka == "text" else f"_in({a}, {b})"
         if op in ("==", "!="):
@@ -405,29 +548,67 @@ class Compiler:
             return f"({a} {op} {b})"
         if ka == kb and (op == "+" and ka in ("text", "list") or op in ("<", "<=", ">", ">=") and ka == "text"):
             return f"({a} {op} {b})"
-        slow = "_less" if op in ("<", "<=", ">", ">=") else "_arith"
-        t = self.temp()
+        if ka == kb == "number" and self.simple(right):
+            return f"({a} {op} {b} if {b} else _arith({op!r}, {a}, {b}))" if self.simple(left) else f"({a} {op} ({b} or _zero({op!r})))"
+        order = op in ("<", "<=", ">", ">=")
+        slow, t = "_less" if order else "_arith", self.temp()
         if small and (op not in ("/", "//", "%") or right[2] != 0):
-            return f"({t} {op} {b} if ({t} := {a}).__class__ is int else {slow}({op!r}, {t}, {b}))"
+            return f"({t} {op} {b} if ({t} := {a}).__class__ in _NUM else {slow}({op!r}, {t}, {b}))"
         if op in ("/", "//", "%"):
-            return f"_arith({op!r}, {a}, {b})"
-        v = self.temp()
-        return f"({t} {op} {v} if ({t} := {a}).__class__ is ({v} := {b}).__class__ and {t}.__class__ is int else {slow}({op!r}, {t}, {v}))"
+            return f"{ {'/': '_div', '//': '_floor', '%': '_rest'}[op]}({a}, {b})"
+        v, fine = self.temp(), "_ORDER" if order else "_ADD" if op == "+" else "_NUM"
+        return f"({t} {op} {v} if ({t} := {a}).__class__ is ({v} := {b}).__class__ and {t}.__class__ in {fine} else {slow}({op!r}, {t}, {v}))"
 
     def e_field(self, e):
+        known = self.type(e[2])
+        if known.__class__ is tuple and known[0] == "rec" and any(k == e[3] for k, _ in known[1]):
+            if e[3] == "groups" and e[2][0] == "call" and target(e[2], self.unit)[0] == "match":
+                a = self.method("match", target(e[2], self.unit)[1])
+                if a and a.startswith("_found("):
+                    return f"_groups({a[7:]}"
+            return f"{self.expr(e[2])}[{e[3]!r}]"
         t = self.temp()
         return f"({t}[{e[3]!r}] if ({t} := {self.expr(e[2])}).__class__ is dict and {e[3]!r} in {t} else _index({t}, {e[3]!r}))"
 
     def e_index(self, e):
-        return f"_index({self.expr(e[2])}, {self.expr(e[3])})"
+        known = self.type(e[2])
+        if self.direct(e):
+            a, i = self.expr(e[2]), self.expr(e[3])
+            self.pending.append((a, i))
+            return f"{a}[{i}]"
+        if known.__class__ is tuple and self.simple(e[2]) and self.simple(e[3]) and self.type(e[3]) in ("int", "text"):
+            a, i = self.expr(e[2]), self.expr(e[3])
+            if known[0] == "list" and self.is_int(e[3]):
+                return f"({a}[{i}] if -len({a}) <= {i} < len({a}) else _index({a}, {i}))"
+            if known[0] != "list":
+                return f"({a}[{i}] if {i} in {a} else _index({a}, {i}))"
+        t, a = self.temp(), self.expr(e[2])
+        if e[3][0] == "lit" and e[3][2].__class__ is int:
+            n = e[3][2]
+            return f"({t}[{n}] if ({t} := {a}).__class__ is list and len({t}) > {n} else _index({t}, {n}))"
+        i, b = self.temp(), self.expr(e[3])
+        if self.infer(e[3]) == "number":
+            return f"({t}[{i}] if (({t} := {a}).__class__ is list) & (({i} := {b}).__class__ is int) and 0 <= {i} < len({t}) else _index({t}, {i}))"
+        return f"({t}[{i}] if (({t} := {a}).__class__ is dict) & (({i} := {b}).__class__ is str) and {i} in {t} else _index({t}, {i}))"
 
-    def with_params(self, params, build):
-        """Build something in which the lambda's parameters are visible, then forget them again."""
-        saved = dict(self.where), dict(self.kinds)
-        for p in params:
-            self.where[p], self.kinds[p] = "v_" + p, None
+    def aside(self, build):
+        """Build a part that may run never, later or more than once."""
+        saved, self.straight = self.straight, False
         out = build()
+        self.straight = saved
+        return out
+
+    def with_params(self, params, build, known=None):
+        """Build something in which the lambda's parameters are visible, then forget them again."""
+        saved, types = (dict(self.where), dict(self.kinds)), self.facts and self.facts.types
+        for p in params:
+            self.where[p], self.kinds[p] = "v_" + p, base(known)
+        if types is not None:
+            self.facts.types = {**types, **dict.fromkeys(params, known)}
+        out = self.aside(build)
         self.where, self.kinds = saved
+        if types is not None:
+            self.facts.types = types
         return out
 
     def e_lambda(self, e):
@@ -443,6 +624,32 @@ class Compiler:
         head = ", ".join("v_" + p for p in params) + (", *" + keep if keep else "")
         return f"(lambda {head.lstrip(', ')}: {self.with_params(params, build)})"
 
+    def method(self, name, args):
+        """Built-ins that are one step in Python once the kinds are known."""
+        types = [self.type(a) for a in args]
+        first, item = types[0] if types else None, None
+        if first.__class__ is tuple and first[0] == "list":
+            item = first[1]
+        if first == "text" and set(types) == {"text"}:
+            word = {"lines": "splitlines", "trim": "strip", "lower": "lower", "upper": "upper", "replace": "replace", "starts": "startswith", "ends": "endswith", "find": "find",
+                    "split": "split" if len(args) == 1 or args[1][0] == "lit" and args[1][2] else None}.get(name)
+            if word:
+                return f"{self.expr(args[0])}.{word}({', '.join(map(self.expr, args[1:]))})"
+        if name == "slice" and first is not None and base(first) in ("text", "list") and all(map(self.is_int, args[1:])):
+            return f"{self.expr(args[0])}[{self.expr(args[1])}:{self.expr(args[2]) if len(args) > 2 else ''}]"
+        if name in ("max", "min") and len(args) == 1 and item in ("int", "number", "text"):
+            t = self.temp()
+            return f"({name}({t}) if ({t} := {self.expr(args[0])}) else b_{name}({t}))"
+        if name == "number" and first in ("int", "number"):
+            return self.expr(args[0])
+        if name == "join" and item == "text" and args[1][0] == "lit" and types[1] == "text":
+            return f"{args[1][2]!r}.join({self.expr(args[0])})"
+        if name == "sum" and item in ("int", "number") or name == "len" and (first == "text" or first.__class__ is tuple):
+            return f"{name}({self.expr(args[0])})"
+        if name == "match" and args[1][0] == "lit" and types == ["text", "text"]:
+            return f"_found({self.const(Pattern(args[1][2]))}, {self.expr(args[0])})"
+        return None
+
     def e_call(self, e):
         name, args = target(e, self.unit)
         if not name:
@@ -453,26 +660,45 @@ class Compiler:
             while args and args[-1] is None:
                 args = args[:-1]
             return f"f{f.unit.id}_{f.name}({', '.join(self.expr(a) if a else '_D' for a in args)})"
+        short = self.method(name, args)
+        if short:
+            return short
         if name == "len":
             t = self.temp()
             return f"(len({t}) if ({t} := {self.expr(args[0])}).__class__ in _SIZED else b_len({t}))"
-        if name in ("map", "filter", "any", "all") and len(args) == 2 and args[1][0] == "lambda" and len(args[1][2]) == 1:
+        if name in ("map", "filter", "any", "all", "count_by", "group_by", "sort", "max_by", "min_by") and len(args) == 2 and args[1][0] == "lambda" and len(args[1][2]) == 1 and (name in ("map", "filter", "any", "all") or not self.has_effect(args[1])):
             t, p, body = self.temp(), args[1][2][0], args[1][3]
-            source = self.expr(args[0])
+            listed, before = self.listed(args[0]), self.type(args[0])
+            seq = target(args[0], self.unit) if args[0][0] == "call" else (None, None)
+            if name in ("map", "filter", "any", "all", "count_by") and listed and seq[0] == "range":
+                source = self.counted(seq[1])
+            else:
+                source = self.expr(args[0])
+            if name == "map" and listed and body[0] == "lit":
+                return f"([{self.expr(body)}] * len({source}))"
 
             def build():
                 inner = self.expr(body)
-                if name != "map" and self.infer(body) != "bool":
+                if name in ("filter", "any", "all") and self.infer(body) != "bool":
                     inner = f"_truth({inner}, {name!r})"
                 return inner
-            inner = self.with_params([p], build)
-            loop = {"map": f"[{inner} for v_{p} in {t}]", "filter": f"[v_{p} for v_{p} in {t} if {inner}]"}.get(name, f"{name}({inner} for v_{p} in {t})")
+            inner = self.with_params([p], build, before[1] if listed else item_kind(target(args[0], self.unit)[0]) if args[0][0] == "call" else None)
+            keys = f"[{inner} for v_{p} in {t}]"
+            loop = {"group_by": f"_group({t}, {keys})", "sort": f"_sort({t}, lambda v_{p}: {inner})", "max_by": f"_ranked('max_by', max, {t}, {keys})", "min_by": f"_ranked('min_by', min, {t}, {keys})", "count_by": f"_count([{inner} for v_{p} in {t}])", "map": f"[{inner} for v_{p} in {t}]", "filter": f"[v_{p} for v_{p} in {t} if {inner}]"}.get(name, f"{name}({inner} for v_{p} in {t})")
+            if listed:
+                once = loop.replace(f" in {t}", f" in {source}") if name in ("map", "filter", "any", "all", "count_by") and ":=" not in source else None  # Python forbids `:=` there
+                return once or f"({loop} if ({t} := {source}) is not None else None)"
             return f"({loop} if ({t} := {source}).__class__ is list else _not_list({name!r}, {t}))"
         return f"b_{name}({', '.join(self.expr(a) for a in args)})"
 
     # -- running
     def load(self):
-        exec(compile("\n".join(self.code), FILE, "exec"), self.space)
+        self.binary = compile("\n".join(self.code), FILE, "exec")
+        self.risky = {n: found for n, found in self.risky.items() if found}
+        self.space["_risky"] = self.risky
+        exec(self.binary, self.space)
+        for rule, name, fields in self.ruled:
+            give_rule(rule, self.space[name], fields)
         for f in self.built:
             self.space[f"f{f.unit.id}_{f.name}"].arity = f.arity
 
@@ -481,25 +707,4 @@ class Compiler:
             self.space[f"main{u.id}"]()
 
     def explain(self, exc):
-        """Any exception from compiled code as a Problem at its Ground line."""
-        tb, spot = exc.__traceback__, None
-        while tb:
-            if tb.tb_frame.f_code.co_filename == FILE:
-                spot = tb
-            tb = tb.tb_next
-        if isinstance(exc, Problem):
-            p = exc
-        elif isinstance(exc, NameError):
-            name = str(exc).split("'")[1].split("_", 1)[-1]
-            p = Problem("undefined", f"`{name}` has no value yet", None, "its `let` runs later than this line")
-        elif isinstance(exc, RecursionError):
-            p = Problem("depth", "a function calls itself without end", None, "check the case that stops the recursion, or use a loop")
-        elif isinstance(exc, TypeError) and "positional argument" in str(exc):
-            p = bug("a function was given the wrong number of arguments", str(exc).replace("v_", ""))
-        else:
-            p = Problem("type", f"{exc.__class__.__name__}: {exc}")
-        if spot:
-            p.file, p.line = self.lines[spot.tb_lineno - 1]
-            if p.values is None:
-                p.values = {k[2:]: v for k, v in spot.tb_frame.f_locals.items() if k.startswith("v_")}
-        return p
+        return explain(exc, self.lines)

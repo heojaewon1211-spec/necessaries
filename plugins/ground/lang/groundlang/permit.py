@@ -5,7 +5,7 @@ Writing files, running programs and calling Python need permission. Reading does
 way of writing a program gets around it; `needs` only predicts, to refuse before anything ran."""
 import os
 
-from .syntax import Lazy, Problem
+from .basic import Lazy, Problem
 
 shlex = Lazy("shlex")
 
@@ -211,10 +211,10 @@ def needs(unit):
     return found
 
 
-def refused(unit):
+def refused(unit, found=None):
     """Problems for what is certainly not allowed, so that a program does not stop halfway."""
     out = []
-    for kind, value, u, line in needs(unit):
+    for kind, value, u, line in (needs(unit) if found is None else found):
         if kind in ("env", "guess"):
             continue
         if value is None:

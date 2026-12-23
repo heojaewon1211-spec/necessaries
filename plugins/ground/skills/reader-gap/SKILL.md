@@ -8,7 +8,7 @@ description: Use when writing a final report, summary, PR description or handoff
 Finds file names, code names and labels in a draft that the user has never been shown.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run --allow-run=git "${CLAUDE_PLUGIN_ROOT}/tools/reader_gap.gnd" DRAFT_FILE
+python3 -S "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run --allow-run=git "${CLAUDE_PLUGIN_ROOT}/tools/reader_gap.gnd" DRAFT_FILE
 ```
 
 Write the draft to a file in the scratchpad directory first, then run the command on it.

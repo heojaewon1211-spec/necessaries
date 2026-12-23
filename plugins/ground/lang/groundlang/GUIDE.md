@@ -2,7 +2,16 @@
 
 Ground is Python, except for what this page says. A word you know from Python means the same here, or does not exist and the error names the right one.
 
-`ground test FILE` (finds every problem, runs the examples), `ground run FILE [ARGS]`, `ground check --json FILE`, `ground -c 'show 1 + 1'`. All problems are listed at once, each with a `fix:` line. Exit codes: 0 fine, 1 failed while running, 2 problems found and nothing ran.
+`ground test FILE` (finds every problem, runs the examples), `ground run FILE [ARGS]`, `ground check --json FILE`, `ground -c 'show 1 + 1'`. All problems are listed at once, each with a `fix:` line, so write the program straight away and let it tell you. Exit codes: 0 fine, 1 failed while running, 2 problems found and nothing ran.
+
+A program is short: statements at the top level, no `main`, functions only for what is used twice or needs an example. This one is complete:
+
+```
+let rows = read_csv("hours.csv") as [{name: text, hours: number 0..80} by name]
+show "total: {sum(map(rows, r -> r.hours))}"
+```
+
+It stops, and says where, when a column is missing, an hour is not a number or outside 0 to 80, a name is there twice, or there are no rows. The rest of the language:
 
 ```
 let LIMIT = 3                            # cannot change
@@ -28,11 +37,11 @@ fn first_number(s)
   return number(match(s, '\d+').text)
 end first_number
 
-fn main() effect                         # effect: may use files, commands, show
+fn report(path) effect                   # effect: may use files, commands, show; so may the top level
   show area(h: 2, w: 5)                  # named arguments
   let port = guess 8080 because "common default, not confirmed"
   show "http://localhost:{port}"         # prints with [guess 1] and explains it at the end
-  let conf = read("app.conf") ?? ""      # ?? gives a default when something fails
+  let conf = read(path) ?? ""           # ?? gives a default when something fails
   if conf matches 'port=8080'
     show settle port by conf             # evidence removes the mark
   elif conf == ""
@@ -48,9 +57,9 @@ fn main() effect                         # effect: may use files, commands, show
     n += 1
   end while
   show range(1000) upto 5                # says how many lines it left out (default 200)
-end main
+end report
 
-main()
+report("app.conf")
 ```
 
 ## Distrust what you read
@@ -61,16 +70,16 @@ Data from files, commands and arguments can be wrong. The program must stop, or 
 shape Row = {name: text, hours: number 0..80, day: date, team: "red" | "blue", note: text?} where hours > 0 or note != none
 
 let rows = read_csv("hours.csv") as [Row by name]   # texts become numbers, no name twice; the error names the row and column
-require len(rows) > 0, "hours.csv has no rows"
+require sum(map(rows, r -> r.hours)) <= 400, "more hours than the team has"
 let first = only(filter(rows, r -> r.day == "2026-01-02"))  # fails when there is none, or two
 let top = max_by(rows, r -> r.hours)                # fails when two share the first place
 let conf = read_json("conf.json") as {port: int 1..65535, tags: [text]}
 let percent = args()[0] as number 0..100            # outside the limits the program stops
 ```
 
-- State the shape of everything you read, with the real limits of each number at both ends: an age is `int 0..130`, a price `number 0.01..`. `x as KIND` converts and checks, `let x: KIND = ...` only checks.
+- State the kind of everything you read, in place or with a `shape` when it is long or used twice, with the real limits of each number at both ends: an age is `int 0..130`, a price `number 0.01..`. `x as KIND` converts and checks, `let x: KIND = ...` only checks.
 - Check a unit or a fixed form instead of dropping it: `match(line, '^(\S+) kg$').groups[0] as number 0..`.
-- State what must hold between the parts of one item with `where`: `shape Trip = {start: date, end: date} where start <= end`. It sees the parts and the pure built-ins.
+- State what must hold between the parts of one item with `where`, in place or in a shape: `read_json("trip.json") as {start: date, end: date} where start <= end`. It sees the parts and the pure built-ins.
 - `require` what must hold between items: parts that make up a whole (`sum(...) == 100`). When there is one row per something, say so: `[Row by item]`.
 - Do not use `??` to replace bad data with a normal value. Let it stop, or show what was skipped.
 

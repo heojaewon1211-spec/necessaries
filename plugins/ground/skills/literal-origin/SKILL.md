@@ -8,7 +8,7 @@ description: Use when finishing a change that added concrete values (URLs, ports
 Lists the concrete values in the diff and where each one first appeared in this session: the user's message, a tool result, or nowhere.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run --allow-run=git "${CLAUDE_PLUGIN_ROOT}/tools/literal_origin.gnd" [--base REV] [--tests] [--all]
+python3 -S "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run --allow-run=git "${CLAUDE_PLUGIN_ROOT}/tools/literal_origin.gnd" [--base REV] [--tests] [--all]
 ```
 
 For every value under **NO ORIGIN**, do one of these:

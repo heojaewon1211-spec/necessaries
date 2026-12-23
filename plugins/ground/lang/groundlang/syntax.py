@@ -1,17 +1,5 @@
 """Tokenizer and parser for Ground. Nodes are tuples: (kind, line, ...fields)."""
-
-class Lazy:
-    """A module that is loaded when first used. Most programs need none of these, and they double the start time."""
-
-    def __init__(self, name):
-        self.__dict__["_name"] = name
-
-    def __getattr__(self, attr):
-        import importlib
-        value = getattr(importlib.import_module(self._name), attr)
-        self.__dict__[attr] = value
-        return value
-
+from .basic import Kind, Lazy, Problem  # noqa: F401  Lazy is for others
 
 KEYWORDS = {
     "as", "ensures", "fn", "effect", "example", "is", "fails", "end", "let", "var", "if", "then", "elif", "else",
@@ -85,41 +73,6 @@ for _ours, _theirs in {
     for _word in _theirs.split():
         FOREIGN[_word] = _ours
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "{": "{", "}": "}"}
-
-
-class Kind:
-    """A declared kind: `[text]`, `text?`, `number 0..100`. Not a tuple, so that nothing mistakes it for a piece of program."""
-    __slots__ = ("base", "optional", "item", "low", "high", "form", "choices", "fields", "name", "rules", "quick", "key")
-
-    def __init__(self, base, optional=False, item=None, low=None, high=None, form=None, choices=None, fields=None, name=None):
-        self.base, self.optional, self.item, self.low, self.high = base, optional, item, low, high
-        self.form, self.choices, self.fields, self.name = form, choices, fields, name
-        self.quick = None  # see `quick` in builtin.py
-        self.rules = []   # [line, condition, function, its text]: what must hold between the parts of a map
-        self.key = None   # the part that no two items of a list may share
-
-    def become(self, other):
-        """Take the meaning of a shape, but keep the own `?`."""
-        for part in ("base", "item", "low", "high", "form", "choices", "fields", "rules", "key"):
-            setattr(self, part, getattr(other, part))
-        self.optional = self.optional or other.optional
-
-    def plain(self):
-        """Does the base say everything?"""
-        return not (self.optional or self.item or self.form or self.choices or self.fields is not None or self.low is not None or self.high is not None)
-
-    def known(self):
-        """The kind every value has, or None when it can vary."""
-        return None if self.optional or self.base == "any" else self.base
-
-
-class Problem(Exception):
-    """An error with a location and, where possible, the way to fix it."""
-
-    def __init__(self, code, message, line=None, fix=None, file=None):
-        super().__init__(message)
-        self.code, self.message, self.line, self.fix, self.file = code, message, line, fix, file
-        self.values = None
 
 
 def tokenize(src, first_line=1, inside=None):
@@ -518,12 +471,7 @@ class Parser:
             self.need("=", f"after `shape {name}`", f"write `shape {name} = {{name: text, age: int 0..}}`")
             shape = self.shapes[name] = self.kind()
             if self.t[self.p][:2] == ("name", "where"):
-                at = self.next()[2]
-                if shape.fields is None:
-                    raise Problem("syntax", "`where` compares the parts of a map", at, "write `shape Trip = {start: date, end: date} where start <= end`")
-                shape.rules.append([at, self.expr(), None, ""])
-                if shape not in self.ruled:
-                    self.ruled.append(shape)
+                raise Problem("syntax", "`where` compares the parts of a map", line, "write `shape Trip = {start: date, end: date} where start <= end`")
             self.eol()
             return ("skip", line)
         if self.take("ensures"):
@@ -575,6 +523,8 @@ class Parser:
             outer, self.rules = self.rules, []
             out = Kind("map", fields=dict(self.items("}", self.part)))
             out.rules, self.rules = self.rules, outer
+            if self.t[self.p][:2] == ("name", "where"):
+                out.rules.append(self.rule(out.fields))
             if out.rules:
                 self.ruled.append(out)
         elif k in ("str", "raw"):
@@ -619,8 +569,19 @@ class Parser:
         kind = self.kind()
         kind.optional = kind.optional or bool(optional)
         if self.t[self.p][:2] == ("name", "where"):
-            self.rules.append([self.next()[2], self.expr(), None, ""])
+            self.rules.append(self.rule({v}))
         return v, kind
+
+    def rule(self, parts):
+        """The condition after `where`. In it, a part may have the name of a keyword, such as `return`."""
+        line = self.next()[2]
+        for i in range(self.p, len(self.t)):
+            k, v = self.t[i][:2]
+            if k == "nl":
+                break
+            if k == "kw" and v in parts and v not in ("and", "or", "not", "in", "matches", "if", "then", "else", "true", "false", "none"):
+                self.t[i] = ("name", *self.t[i][1:])
+        return [line, self.binary(0), None, ""]
 
     def as_kind(self, e):
         while self.at("as"):
@@ -826,6 +787,8 @@ def soften(toks, line_start=True):
             first = toks[i - 1][0] == "nl" if i else line_start
             if not first or t[1] == "end" and toks[i + 1][0] == "op" and toks[i + 1][1] in ("=", "+=", "-=", "*=", "/=", ".", "["):
                 toks[i] = ("name", *t[1:])
+        elif t[0] == "kw" and t[1] == "by" and (not i or toks[i - 1][0] in ("nl", "op", "kw") and toks[i - 1][1] not in (")", "]", "}", "true", "false", "none", "end")):
+            toks[i] = ("name", *t[1:])  # `by` joins two things in `settle x by y`; where nothing stands before it, it is a name
     return toks
 
 
