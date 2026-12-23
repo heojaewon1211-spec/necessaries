@@ -78,10 +78,11 @@ let shares = read_json("shares.json") as {*: number 0..100}   # any keys, every 
 let percent = args()[0] as number 0..100            # outside the limits the program stops
 ```
 
-- State the kind of everything you read, in place or with a `shape` when it is long or used twice, with the real limits of each number at both ends: an age is `int 0..130`, a price `number 0.01..`. `x as KIND` converts and checks, `let x: KIND = ...` only checks.
+- State the kind of everything you read, in place or with a `shape` when it is long or used twice, with the limits of each number at both ends. Take the limits from the task, not from what is possible at all: the age of an employee is `int 14..80`, not `int 0..130`. A price is `number 0.01..`. `x as KIND` converts and checks, `let x: KIND = ...` only checks.
 - Check a unit or a fixed form instead of dropping it: `match(line, '^(\S+) kg$').groups[0] as number 0..`.
 - State what must hold between the parts of one item with `where`, in place or in a shape: `read_json("trip.json") as {start: date, end: date} where start <= end`. It sees the parts and the pure built-ins.
 - `require` what must hold between items: parts that make up a whole (`sum(...) == 100`). When there is one row per something, say so: `[Row by item]`.
+- A result has limits too: what is left, saved or elapsed is not negative. `let left: number 0.. = budget - spent` stops when the data makes no sense.
 - Do not use `??` to replace bad data with a normal value. Let it stop, or show what was skipped.
 
 ## What differs from Python
@@ -117,7 +118,7 @@ Pure
 
 Effect. Writing files, running programs, using the network and calling Python (except `math`) need permission from the command line: `ground run --allow-write=out --allow-run=git --allow-net=example.com --allow-python=statistics FILE`. `ground needs FILE` lists what a program would use, what it guesses, and the options for it. Do not add a permission the user has not agreed to. A refusal is not a failure: `??` and `try` do not catch it.
 - Files: `read(path) read_json(path) read_csv(path, sep) write(path, text) exists is_file files(glob) read_jsonl mtime size absolute`
-- System: `run(["git", "status"], dir)` gives `{out, err}`, uses no shell, and fails when the program does. `run_status(...)` gives `{code, out, err}` and leaves the judgement to you. `env(name) args() stdin() cwd() home() now() exit(code)`
+- System: `run(["git", "status"], dir)` gives `{out, err}`, uses no shell, and fails when the program does. `run_status(...)` gives `{code, out, err}` and does not stop, so use it only to decide by `code`. `env(name) args() stdin() cwd() home() now() exit(code)`
 - Network: `fetch(url)` gives the text and fails on an error answer. `fetch(url, {method: "POST", body: {a: 1}, headers: {}})`
 - Python: `python("math.sqrt")(16)` calls any importable function that returns text, numbers, lists or maps.
 

@@ -346,6 +346,25 @@ class Checker:
             if s[0] != "fn":
                 self.stmt(s)
         self.run_functions()
+        for body in [[s for s in self.u.body if s[0] != "fn"]] + [f.body for f in self.u.own]:
+            self.unread_status(body)
+
+    def unread_status(self, body):
+        """`run_status` does not stop when the program fails, so whoever calls it has to look at the exit code."""
+        asked, looked = [], False
+
+        def walk(e):
+            nonlocal looked
+            if isinstance(e, tuple) and e:
+                if e[0] == "call" and target(e, self.u)[0] == "run_status":
+                    asked.append(e[1])
+                looked = looked or e[0] == "field" and e[3] == "code" or e[0] == "index" and e[3][0] == "lit" and e[3][2] == "code"
+            if isinstance(e, (tuple, list)):
+                for x in e:
+                    walk(x)
+        walk(body)
+        if asked and not looked and not any(s[2] for s in returns(body)):  # a function may hand the result on
+            self.u.note(asked[0], "unread", "`run_status` does not stop when the program fails, and its `code` is never looked at", "use `run`, which stops, or decide by `r.code`")
 
     def run_functions(self):
         for f in self.u.own:
