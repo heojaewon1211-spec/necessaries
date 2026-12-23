@@ -15,6 +15,6 @@ Then work in this order:
 
 1. Write the `.gnd` file. Put logic in pure functions with `example` lines, and files, commands and output in `effect` functions.
 2. `python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" test FILE.gnd` reports every static problem at once, then runs the examples.
-3. `python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run FILE.gnd [ARGS]`
+3. `python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run FILE.gnd [ARGS]`. Writing files, running programs and calling Python are refused until options such as `--allow-write=out --allow-run=git` stand before the file name; `needs FILE.gnd` lists them. Use only permissions the user has agreed to.
 
 Write `guess VALUE because "REASON"` for any value you have not verified. Everything computed from it is marked in the output. Do not remove the mark with `settle` unless you hold real evidence.

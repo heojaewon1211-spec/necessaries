@@ -8,7 +8,7 @@ description: Use when about to say a file was reviewed, that nothing else in it 
 Shows which lines of a file have been in front of you in their current form, by comparing the file with everything tools returned in this session.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run "${CLAUDE_PLUGIN_ROOT}/tools/read_coverage.gnd" [FILE...]
+python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run --allow-run=git "${CLAUDE_PLUGIN_ROOT}/tools/read_coverage.gnd" [FILE...]
 ```
 
 With no files it covers the files changed since HEAD.

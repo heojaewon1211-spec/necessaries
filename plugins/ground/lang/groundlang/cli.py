@@ -1,16 +1,18 @@
 """ground run|check|test|fmt FILE, ground -c CODE, ground repl, ground guide"""
-import json
 import os
 import sys
 
 from . import __version__
 from . import builtin as B
+from . import permit
 from .builtin import Failure, kind, text
 from .check import UNITS, Function, load, problems
 from .check import OWN, Unit, separate
 from .compiler import Compiler, names_in
 from .machine import Machine, strip
-from .syntax import Problem
+from .syntax import Lazy, Problem
+
+json = Lazy("json")
 
 HELP = """Ground {v}, a language for code written by an AI
 
@@ -19,8 +21,16 @@ HELP = """Ground {v}, a language for code written by an AI
   ground test FILE...        run the examples         --strong  also find examples that prove too little
   ground fmt FILE...         fix indentation          --check   only report, change nothing
   ground -c 'CODE'           run a piece of code
+  ground needs FILE          list the files, programs and Python functions it would use
   ground repl                try things line by line
   ground guide               the whole language on one page
+
+A program may not write files, run programs or call Python (except math) unless you say so.
+These go before the file name, and work with run, test, repl and -c:
+
+  --allow-write=DIR,FILE     --allow-run=git,"npm test"     --allow-python=statistics
+  --allow-read=DIR           read only there; without it, reading is free
+  --allow-all                no limits
 """
 
 
@@ -77,7 +87,7 @@ def execute(unit, strict=False, reference=False):
     try:
         if reference or any(uses_guess(u.body) for u in family(unit)):
             sys.setrecursionlimit(20000)
-            machine = Machine(strict)
+            machine = Machine(strict, None if reference else unit)
             interpret(unit, machine)
         else:
             sys.setrecursionlimit(5000)
@@ -139,7 +149,7 @@ def run_examples(units, main):
     compiled = None
     if any(uses_guess(u.body) for u in units):
         sys.setrecursionlimit(20000)
-        machine = Machine()
+        machine = Machine(main=main)
         constants(units, machine)
         for u in units:
             for f in u.own:
@@ -275,6 +285,27 @@ def prepare(path, src=None):
     return unit
 
 
+def permitted(unit):
+    found = permit.refused(unit)
+    if found and any(a.startswith("--allow-") for a in B.ARGS):
+        raise Stop([Problem("option", "the --allow- options go before the file name; after it they belong to the program", None, "ground run --allow-... FILE")])
+    if found:
+        raise Stop(found)
+    return unit
+
+
+def needs(path, as_data):
+    rows, flags = permit.summary(permit.needs(prepare(path)))
+    if as_data:
+        print(json.dumps({"needs": [{"kind": k, "what": w, "at": at} for k, w, at in rows], "options": flags}, ensure_ascii=False))
+        return 0
+    for k, w, at in rows:
+        print(f"{k:<7} {w}   ({', '.join(at[:5])}{', ...' if len(at) > 5 else ''})")
+    import shlex
+    print(("\n" if rows else "") + (f"To allow all of it: ground run {' '.join(map(shlex.quote, flags))} {shlex.quote(path)}" if flags else "It needs no permission."))
+    return 0
+
+
 def repl():
     from .check import Checker
     print(f"Ground {__version__}. Type an expression or a statement; empty line or Ctrl-D to leave.")
@@ -343,8 +374,13 @@ def options(argv, known):
     """Split leading options from the rest."""
     chosen = set()
     while argv and argv[0].startswith("--"):
+        if argv[0].startswith("--allow-") and "--allow-" in known:
+            if not permit.allow(argv[0]):
+                raise Stop([Problem("option", f"cannot use {argv[0]}", None, "write --allow-write=FOLDER, --allow-run=PROGRAM, --allow-python=MODULE, --allow-read=FOLDER or --allow-all")])
+            argv.pop(0)
+            continue
         if argv[0] not in known:
-            raise Stop([Problem("option", f"unknown option {argv[0]}", None, f"this command takes {', '.join(known) or 'no options'}")])
+            raise Stop([Problem("option", f"unknown option {argv[0]}", None, f"this command takes {', '.join(k + '...' if k.endswith('-') else k for k in known) or 'no options'}")])
         chosen.add(argv.pop(0))
     return chosen
 
@@ -357,7 +393,11 @@ def main(argv=None):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(HELP.format(v=__version__))
         return 0
-    verb = argv.pop(0)
+    permit.reset()
+    early = []
+    while argv and argv[0].startswith("--allow-"):
+        early.append(argv.pop(0))
+    verb = argv.pop(0) if argv else "help"
     chosen = set()
     try:
         if verb in ("--version", "version"):
@@ -368,26 +408,32 @@ def main(argv=None):
                 print(f.read().rstrip())
             return 0
         if verb == "repl":
+            options(early + argv, ["--allow-"])
             return repl()
         if verb == "-c":
+            argv[:0] = early
+            options(argv, ["--allow-"])
             if not argv:
                 raise Stop([Problem("option", "-c needs code", None, "ground -c 'show 1 + 1'")])
             src = argv.pop(0)
             B.ARGS[:] = argv
-            return execute(prepare("command", src))
+            return execute(permitted(prepare("command", src)))
         if verb.endswith(".gnd"):  # `ground file.gnd` means run
             argv.insert(0, verb)
             verb = "run"
-        flags = {"run": ["--strict", "--json", "--reference"], "check": ["--json"], "test": ["--strong", "--json"], "fmt": ["--check"]}
+        flags = {"run": ["--allow-", "--strict", "--json", "--reference"], "check": ["--json"], "test": ["--allow-", "--strong", "--json"], "needs": ["--json"], "fmt": ["--check"]}
         if verb not in flags:
             raise Stop([Problem("option", f"unknown command {verb}", None, "see `ground help`")])
+        argv[:0] = early
         chosen = options(argv, flags[verb])
         if not argv:
             raise Stop([Problem("option", f"{verb} needs a file", None, f"ground {verb} FILE.gnd")])
         if verb == "run":
             path = argv.pop(0)
             B.ARGS[:] = argv
-            return execute(prepare(path), "--strict" in chosen, "--reference" in chosen)
+            return execute(permitted(prepare(path)), "--strict" in chosen, "--reference" in chosen)
+        if verb == "needs":
+            return needs(argv[0], "--json" in chosen)
         if verb == "check":
             for path in argv:
                 prepare(path)

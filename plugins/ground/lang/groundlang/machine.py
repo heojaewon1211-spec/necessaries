@@ -4,6 +4,7 @@ import os
 import sys
 
 from . import builtin as B
+from . import hot
 from .builtin import Failure, bug, kind, text
 from .check import TRUTH, Function, arrange, function, near, target
 from .syntax import Problem
@@ -212,8 +213,9 @@ def too_long(most):
 
 
 class Machine:
-    def __init__(self, strict=False):
-        self.strict = strict
+    def __init__(self, strict=False, main=None):
+        """`main`, when given, is the program whose guess-free parts may run as compiled Python."""
+        self.strict, self.heat = strict, hot.Heat(main) if main else None
         self.pc = NO_WHY   # reasons governing the branch being run
         # When a guess decides whether a jump happens, everything after it depends on the guess too:
         self.after_return, self.after_break = NO_WHY, NO_WHY  # up to the end of the function, or of the loop
@@ -227,6 +229,15 @@ class Machine:
         if isinstance(f, Function):
             if not f.arity[0] <= len(args) <= f.arity[1]:
                 raise bug(f"`{f.name}` takes {len(f.params)} argument(s), got {len(args)}")
+            if self.heat and not self.pc and f.native is not False:
+                f.calls += 1
+                if f.calls > hot.HOT:
+                    if f.native is None:
+                        f.native = self.heat.build(f) or False
+                    if f.native:
+                        done, result = self.heat.run(f.native, args)
+                        if done:
+                            return result
             frame = {None: NO_WHY}
             self.depth += 1
             kept, self.after_return, self.after_break = (self.pc, self.after_return, self.after_break), NO_WHY, NO_WHY
@@ -374,6 +385,7 @@ class Machine:
                     mark(fr, names, why)
         elif k == "for":
             names, seq, body, touched = s[2], self.expr(s[3], u), self.block(s[4], u), changed(s[4])
+            native = self.heat and self.heat.loop(s, u)
 
             def go(fr):
                 xs = seq(fr)
@@ -388,6 +400,8 @@ class Machine:
                     raise bug(f"`for` needs a list or a map, got {kind(xs)}", "for text use `lines(x)` or `split(x, \"\")`" if kind(xs) == "text" else None)
                 if kind(xs) == "map" and len(names) == 1:
                     raise bug("looping over a map needs two names", "write `for key, value in m`, or `for key in keys(m)`")
+                if native and not why and not self.pc and native(fr, xs):
+                    return
 
                 def once(fr):
                     if len(names) == 2:
@@ -407,8 +421,11 @@ class Machine:
             go = self.looped(touched, go)
         elif k == "while":
             cond, limit, body, touched = self.expr(s[2], u), self.expr(s[3], u), self.block(s[4], u), changed(s[4])
+            native = self.heat and self.heat.loop(s, u)
 
             def go(fr):
+                if native and not self.pc and native(fr):
+                    return
                 most, n = strip(limit(fr))[0], 0
                 while True:
                     v, why = strip(cond(fr))
@@ -606,7 +623,19 @@ class Machine:
             name, args = target(e, u)
             if name:
                 f = function(name, u)
+                native = self.heat and name in hot.TAKES_FUNCTION and len(args) == 2 and args[1][0] == "lambda" and self.heat.over(e, name, args, u)
                 args = [self.expr(a, u) if a else (lambda fr: DEFAULT) for a in arrange(f, args)]
+                if native:
+                    items, action = args
+
+                    def each(fr):
+                        xs = items(fr)
+                        if xs.__class__ is list and not self.pc:
+                            done, result = native(fr, xs)
+                            if done:
+                                return result
+                        return self.call(f, [xs, action(fr)])
+                    return each
                 return lambda fr: self.call(f, [a(fr) for a in args])
             f, args = self.expr(e[2], u), [self.expr(a, u) for a in args]
             return lambda fr: self.call(f(fr), [a(fr) for a in args])

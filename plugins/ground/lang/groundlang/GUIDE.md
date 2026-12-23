@@ -74,7 +74,7 @@ Pure
 - Maps: `keys values has(map, key)`
 - Other: `kind(x) hash(text) json_parse(text) json_text(x) seconds(iso_time) basename dirname path_join(a, b) relative(path, base)`
 
-Effect
+Effect. Writing files, running programs and calling Python (except `math`) need permission from the command line: `ground run --allow-write=out --allow-run=git --allow-python=statistics FILE`. `ground needs FILE` lists what a program would use and the options for it. Do not add a permission the user has not agreed to. A refusal is not a failure: `??` and `try` do not catch it.
 - Files: `read(path) write(path, text) exists is_file files(glob) read_jsonl mtime size absolute`
 - System: `run(["git", "status"], dir)` gives `{code, out, err}` and uses no shell. `env(name) args() stdin() cwd() home() now() exit(code)`
 - Python: `python("math.sqrt")(16)` calls any importable function that returns text, numbers, lists or maps.

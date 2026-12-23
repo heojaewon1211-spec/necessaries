@@ -5,11 +5,10 @@ import sys
 from . import builtin as B
 from .builtin import Failure, bug, kind, text
 from .check import Function, arrange, function, infer, target
-from .machine import arith, boolean, equal, index, inside, less, match, put, render, too_long
+from .machine import DEFAULT, arith, boolean, equal, index, inside, less, match, put, render, too_long
 from .syntax import Problem
 
 FILE = "<ground>"
-DEFAULT = object()
 
 
 def call(f, *args):
@@ -106,16 +105,18 @@ def names_in(node, out):
 
 
 class Compiler:
-    def __init__(self, main, examples=False):
+    def __init__(self, main, examples=False, only=None):
         self.space = dict(RUNTIME)
         self.space.update({"b_" + n: f for t in (B.PURE, B.EFFECT) for n, f in t.items()})
         self.code, self.lines, self.pad = [], [], 1
         self.units, self.tests, self.count = [], [], 0
         self.collect(main)
         self.main = main
-        for u in self.units:
-            for f in u.own:
-                self.function(f, u)
+        self.built = [f for u in self.units for f in u.own] if only is None else only
+        for f in self.built:
+            self.function(f, f.unit)
+        if only is not None:
+            return
         for u in self.units:
             self.top(u, examples)
         if examples:
@@ -459,9 +460,8 @@ class Compiler:
     # -- running
     def load(self):
         exec(compile("\n".join(self.code), FILE, "exec"), self.space)
-        for u in self.units:
-            for f in u.own:
-                self.space[f"f{u.id}_{f.name}"].arity = f.arity
+        for f in self.built:
+            self.space[f"f{f.unit.id}_{f.name}"].arity = f.arity
 
     def run(self):
         for u in self.units:

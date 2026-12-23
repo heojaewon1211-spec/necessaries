@@ -8,7 +8,7 @@ description: Use when about to commit or summarise changes after running install
 Separates changed files you edited or named from files that changed as a side effect, and names the command that was running at the time.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run "${CLAUDE_PLUGIN_ROOT}/tools/bystander.gnd"
+python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run --allow-run=git "${CLAUDE_PLUGIN_ROOT}/tools/bystander.gnd"
 ```
 
 For each file under **NOT ACCOUNTED FOR**, look at its diff and then keep it on purpose and mention it, or leave it out of the commit. Revert it only if a command of yours produced it.

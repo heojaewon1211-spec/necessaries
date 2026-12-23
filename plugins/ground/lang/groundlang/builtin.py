@@ -1,15 +1,15 @@
 """Ground's built-in functions. PURE ones may be used anywhere; EFFECT ones only in `effect` functions."""
-import fnmatch
-import functools
-import hashlib
-import json
+import math  # noqa: F401  allowed without permission, so it must be the real one
 import os
 import posixpath
-import re
 import sys
 import time
 
-from .syntax import Problem
+from . import permit
+from .syntax import Lazy, Problem
+
+fnmatch, hashlib, json, re = map(Lazy, ("fnmatch", "hashlib", "json", "re"))
+PATTERNS = {}
 
 
 class Failure(Problem):
@@ -48,10 +48,15 @@ def text(v):
         return f"<a {kind(v)} that contains itself>"
 
 
-@functools.lru_cache(maxsize=512)
 def rx(pattern):
+    known = PATTERNS.get(pattern)
+    if known:
+        return known
+    if len(PATTERNS) > 500:
+        PATTERNS.clear()
     try:
-        return re.compile(pattern)
+        PATTERNS[pattern] = re.compile(pattern)
+        return PATTERNS[pattern]
     except re.error as e:
         raise bug(f"bad regular expression {pattern!r}: {e}", "write patterns as raw strings: '...'") from None
 
@@ -141,9 +146,9 @@ pure("lf", name="map")(lambda xs, f: [f(x) for x in xs])
 pure("lf", name="filter")(lambda xs, f: [x for x in xs if truth(f(x), "filter")])
 pure("lf", name="any")(lambda xs, f: any(truth(f(x), "any") for x in xs))
 pure("lf", name="all")(lambda xs, f: all(truth(f(x), "all") for x in xs))
-pure("t", name="escape")(re.escape)
+pure("t", name="escape")(lambda s: re.escape(s))
 pure("t", name="hash")(lambda s: hashlib.sha256(s.encode("utf-8", "surrogateescape")).hexdigest()[:16])
-pure("tt", name="glob_match")(fnmatch.fnmatch)
+pure("tt", name="glob_match")(lambda path, pattern: fnmatch.fnmatch(path, pattern))
 pure("t", name="basename")(posixpath.basename)
 pure("t", name="dirname")(posixpath.dirname)
 pure("tt", name="path_join")(posixpath.join)
@@ -253,6 +258,7 @@ def seconds(iso):
 # -- effects
 @effect("t")
 def read(path):
+    permit.ask_read(path)
     try:
         with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
             return f.read()
@@ -263,10 +269,11 @@ def read(path):
 @effect("tt")
 def write(path, s):
     """Atomic, private to the user."""
+    permit.ask_write(path)
     try:
         os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600), "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
             f.write(s)
         os.replace(tmp, path)
     except OSError as e:
@@ -289,6 +296,7 @@ def read_jsonl(path):
 def run(cmd, cwd=None):
     if not cmd or any(kind(c) != "text" for c in cmd):
         raise bug("run: the command must be a list of texts", 'write `run(["git", "status"])`')
+    permit.ask_run(cmd)
     import subprocess
     try:
         p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
@@ -306,6 +314,7 @@ def env(name):
 
 @effect("t")
 def mtime(path):
+    permit.ask_read(path)
     try:
         return os.stat(path).st_mtime
     except OSError as e:
@@ -314,6 +323,7 @@ def mtime(path):
 
 @effect("t")
 def size(path):
+    permit.ask_read(path)
     try:
         return os.stat(path).st_size
     except OSError as e:
@@ -326,14 +336,22 @@ def exit_(code):
     raise SystemExit(int(code))
 
 
-effect("t", name="exists")(os.path.exists)
-effect("t", name="is_file")(os.path.isfile)
+@effect("t")
+def exists(path):
+    permit.ask_read(path)
+    return os.path.exists(path)
+
+
+@effect("t")
+def is_file(path):
+    permit.ask_read(path)
+    return os.path.isfile(path)
 
 
 @effect("t")
 def files(pattern):
     import glob
-    return sorted(glob.glob(pattern, recursive=True))
+    return sorted(p for p in glob.glob(pattern, recursive=True) if permit.read_ok(p))
 
 
 effect("", name="cwd")(os.getcwd)
@@ -357,6 +375,8 @@ def from_python(v, name):
 def python(name):
     """Any importable Python function or constant, by dotted name."""
     import importlib
+    import types
+    permit.ask_python(name)
     parts = name.split(".")
     for cut in range(len(parts), 0, -1):
         try:
@@ -366,6 +386,10 @@ def python(name):
         try:
             for part in parts[cut:]:
                 obj = getattr(obj, part)
+                # A module can hold other modules: `json.codecs.open` is not part of json.
+                inner = obj.__name__ if isinstance(obj, types.ModuleType) else name if part.startswith("_") else None
+                if inner and permit.ALLOWED["python"] is not True and (part.startswith("_") or not permit.module_ok(inner)):
+                    raise Problem("permission", f"`{name}` leaves the modules that are allowed", None, "name the function by the module it belongs to")
         except AttributeError:
             break
         if not callable(obj):

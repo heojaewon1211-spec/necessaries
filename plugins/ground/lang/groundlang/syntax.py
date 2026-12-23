@@ -1,5 +1,18 @@
 """Tokenizer and parser for Ground. Nodes are tuples: (kind, line, ...fields)."""
 
+class Lazy:
+    """A module that is loaded when first used. Most programs need none of these, and they double the start time."""
+
+    def __init__(self, name):
+        self.__dict__["_name"] = name
+
+    def __getattr__(self, attr):
+        import importlib
+        value = getattr(importlib.import_module(self._name), attr)
+        self.__dict__[attr] = value
+        return value
+
+
 KEYWORDS = {
     "fn", "effect", "example", "is", "fails", "end", "let", "var", "if", "then", "elif", "else",
     "for", "in", "while", "upto", "return", "break", "continue", "show", "require", "use",

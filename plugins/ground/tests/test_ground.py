@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,19 @@ TOOLS = os.path.join(ROOT, "tools")
 
 def ground(*args, cwd=None, env=None, stdin=""):
     return subprocess.run([sys.executable, GROUND, *args], cwd=cwd, env={**os.environ, **(env or {})}, input=stdin, capture_output=True, text=True, encoding="utf-8")
+
+
+def commands():
+    """The commands exactly as the skills and hooks give them, permissions included."""
+    with open(os.path.join(ROOT, "hooks", "hooks.json"), encoding="utf-8") as f:
+        texts = [h["command"] for group in json.load(f)["hooks"].values() for g in group for h in g["hooks"]]
+    for d in os.listdir(os.path.join(ROOT, "skills")):
+        with open(os.path.join(ROOT, "skills", d, "SKILL.md"), encoding="utf-8") as f:
+            texts.append(f.read())
+    return {m[2]: m[1] for t in texts for m in re.finditer(r'(python3 "[^"\n]*" run [^\n]*/tools/(\w+)\.gnd")', t)}
+
+
+COMMANDS = commands()
 
 
 class Tools(unittest.TestCase):
@@ -60,7 +75,8 @@ class Tools(unittest.TestCase):
         self.row(type="user", timestamp=stamp(end), message={"content": [{"type": "tool_result", "tool_use_id": str(self.n), "content": result, "is_error": error}]})
 
     def tool(self, name, *args, stdin="", code=0):
-        r = ground("run", os.path.join(TOOLS, name + ".gnd"), *args, cwd=self.repo, env=self.env, stdin=stdin)
+        line = COMMANDS[name] + " " + " ".join(map(shlex.quote, args))
+        r = subprocess.run(["sh", "-c", line], cwd=self.repo, env={**os.environ, **self.env, "CLAUDE_PLUGIN_ROOT": ROOT}, input=stdin, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 

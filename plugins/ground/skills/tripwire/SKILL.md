@@ -8,7 +8,7 @@ description: Use when a plan or a change depends on something in the repository 
 Records an assumption as a small check. A hook repeats it after every edit and command, and tells you once if it stops being true.
 
 ```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run "${CLAUDE_PLUGIN_ROOT}/tools/tripwire.gnd"
+python3 "${CLAUDE_PLUGIN_ROOT}/lang/ground.py" run --allow-run=git --allow-write="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/ground-state" "${CLAUDE_PLUGIN_ROOT}/tools/tripwire.gnd"
 ```
 
 ```
