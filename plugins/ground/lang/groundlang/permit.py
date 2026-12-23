@@ -9,14 +9,14 @@ from .syntax import Lazy, Problem
 
 shlex = Lazy("shlex")
 
-KINDS = ("write", "run", "python", "read")
+KINDS = ("write", "run", "python", "net", "read")
 SAFE = ("math",)  # Python modules that can only compute
 ALLOWED = {}      # kind -> True for everything, or a list of folders, commands or modules
 
 
 def reset():
     ALLOWED.clear()
-    ALLOWED.update(write=[], run=[], python=[], read=True)
+    ALLOWED.update(write=[], run=[], python=[], net=[], read=True)
 
 
 reset()
@@ -90,6 +90,35 @@ def module_ok(name):
     return ALLOWED["python"] is True or any(name == m or name.startswith(m + ".") for m in (*SAFE, *ALLOWED["python"]))
 
 
+def host_of(url):
+    """`example.com`, with the port when the address names one; None when it is not a web address."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+        # `http://a.com\\@b.com` and the like: programs disagree about which host that is
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc or any(c in "\\\"<>" or c <= " " for c in url):
+            return None
+        return parts.hostname + (f":{parts.port}" if parts.port else "")
+    except ValueError:
+        return None
+
+
+def host_ok(host):
+    """`example.com` allows that host on any port, `example.com:8080` one port, `*.example.com` all below it."""
+    if ALLOWED["net"] is True:
+        return True
+    name = host.rsplit(":", 1)[0] if host.rsplit(":", 1)[-1].isdigit() else host
+    return any(e.lower() in (host, name) or e.startswith("*.") and name.endswith(e[1:].lower()) for e in ALLOWED["net"])
+
+
+def ask_net(url):
+    host = host_of(url)
+    if not host:
+        raise Problem("type", f"fetch: `{url[:80]}` is not a web address", None, "write the whole address: `https://example.com/data.json`")
+    if not host_ok(host):
+        raise denied("net", f"fetching from `{host}`", host, host)
+
+
 def ask_write(path):
     if not write_ok(path):
         raise denied("write", f"writing `{path}`", path, path)
@@ -112,7 +141,7 @@ def ask_python(name):
 
 # ---------------------------------------------------------------- what a program would do
 
-READS = ("read", "read_jsonl", "files", "exists", "is_file", "mtime", "size")
+READS = ("read", "read_json", "read_csv", "read_jsonl", "files", "exists", "is_file", "mtime", "size")
 
 
 def needs(unit):
@@ -125,7 +154,7 @@ def needs(unit):
         if not args:
             return None
         a = args[0]
-        if name == "run":
+        if name in ("run", "run_status"):
             words = []
             while a[0] == "bin" and a[2] == "+":  # ["git"] + rest: the beginning is known
                 a = a[3]
@@ -134,6 +163,9 @@ def needs(unit):
                     break
                 words.append(x[2])
             return words or None
+        if name == "fetch":
+            start = a[2] if a[0] == "lit" else a[2][0] + ("" if "/" in a[2][0][8:] else "\0") if a[0] == "text" and a[2] and isinstance(a[2][0], str) else ""
+            return host_of(start) if isinstance(start, str) and "\0" not in start else None
         return a[2] if a[0] == "lit" and isinstance(a[2], str) else None
 
     def use(name, args, u, line):
@@ -144,7 +176,7 @@ def needs(unit):
                 todo.append((f.body, f.unit))
                 todo.append(([d for _, _, d in f.specs if d], f.unit))
         elif name in B.EFFECT:
-            kind = "read" if name in READS else name if name in ("write", "run", "python", "env") else None
+            kind = "read" if name in READS else "run" if name == "run_status" else "net" if name == "fetch" else name if name in ("write", "run", "python", "env") else None
             if kind:
                 found.append((kind, value(name, args), u, line))
 
@@ -152,6 +184,8 @@ def needs(unit):
         if isinstance(e, tuple) and e:
             if e[0] == "lit":
                 return
+            if e[0] == "guess":
+                found.append(("guess", e[2][2] if e[2][0] == "lit" and isinstance(e[2][2], str) else str(e[2][2]) if e[2][0] == "lit" else None, u, e[1]))
             if e[0] == "call":
                 name, args = target(e, u)
                 if name:
@@ -181,16 +215,18 @@ def refused(unit):
     """Problems for what is certainly not allowed, so that a program does not stop halfway."""
     out = []
     for kind, value, u, line in needs(unit):
-        if kind == "env":
+        if kind in ("env", "guess"):
             continue
         if value is None:
             bad = not ALLOWED[kind]
             if bad:
-                p = denied(kind, {"write": "writing a file", "run": "running a program", "python": "calling Python"}[kind], None, None)
+                p = denied(kind, {"write": "writing a file", "run": "running a program", "python": "calling Python", "net": "using the network"}[kind], None, None)
         else:
-            bad = not {"write": write_ok, "read": read_ok, "python": module_ok, "run": lambda c: run_ok(c, False)}[kind](value)
+            bad = not {"write": write_ok, "read": read_ok, "python": module_ok, "net": host_ok, "run": lambda c: run_ok(c, False)}[kind](value)
             if bad:
                 try:
+                    if kind == "net":
+                        raise denied("net", f"fetching from `{value}`", value, value)
                     {"write": ask_write, "read": ask_read, "python": ask_python, "run": ask_run}[kind](value)
                     p = denied(kind, f"running `{' '.join(value)}`", value, value[0])
                 except Problem as e:
@@ -207,10 +243,10 @@ def summary(found):
     for kind, value, u, line in found:
         shown = "decided while running" if value is None else " ".join(value) if kind == "run" else value
         rows.setdefault((kind, shown), []).append(f"{os.path.basename(u.path)}:{line}")
-        if kind in ("write", "run", "python") and not (kind == "python" and value and value.split(".")[0] in SAFE):
+        if kind in ("write", "run", "python", "net") and not (kind == "python" and value and value.split(".")[0] in SAFE):
             flags.setdefault(kind, [])
-            one = {"write": "FOLDER", "run": "PROGRAM", "python": "MODULE"}[kind] if value is None else value[0] if kind == "run" else value
+            one = {"write": "FOLDER", "run": "PROGRAM", "python": "MODULE", "net": "HOST"}[kind] if value is None else value[0] if kind == "run" else value
             if one not in flags[kind]:
                 flags[kind].append(one)
-    order = ("write", "run", "python", "read", "env")
+    order = ("write", "run", "python", "net", "read", "env", "guess")
     return sorted(((k, w, at) for (k, w), at in rows.items()), key=lambda r: order.index(r[0])), [f"--allow-{k}={','.join(v)}" for k, v in sorted(flags.items(), key=lambda f: order.index(f[0]))]

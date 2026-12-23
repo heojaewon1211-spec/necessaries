@@ -14,16 +14,16 @@ class Lazy:
 
 
 KEYWORDS = {
-    "fn", "effect", "example", "is", "fails", "end", "let", "var", "if", "then", "elif", "else",
+    "as", "ensures", "fn", "effect", "example", "is", "fails", "end", "let", "var", "if", "then", "elif", "else",
     "for", "in", "while", "upto", "return", "break", "continue", "show", "require", "use",
     "and", "or", "not", "matches", "guess", "because", "settle", "by", "try", "true", "false", "none",
 }
-OPS = ["|>", "->", "??", "?", "+=", "-=", "*=", "/=", "//", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%",
+OPS = ["|>", "|", "..", "->", "??", "?", "+=", "-=", "*=", "/=", "//", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%",
        "(", ")", "[", "]", "{", "}", ",", ":", "."]
 # A line ending in one of these continues on the next line.
-CONTINUES = {"|>", "->", "??", "+=", "-=", "*=", "/=", "//", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%", ",", "and", "or", "not"}
-KINDS = ("text", "number", "bool", "list", "map", "function", "any")
-KIND_WORDS = {"str": "text", "string": "text", "String": "text", "int": "number", "float": "number", "dict": "map", "object": "map", "boolean": "bool", "array": "list"}
+CONTINUES = {"|>", "|", "->", "??", "+=", "-=", "*=", "/=", "//", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%", ",", "and", "or", "not"}
+KINDS = ("text", "number", "int", "date", "time", "bool", "list", "map", "function", "any")
+KIND_WORDS = {"str": "text", "string": "text", "String": "text", "integer": "int", "Number": "number", "datetime": "date", "whole": "int", "float": "number", "dict": "map", "object": "map", "Object": "map", "Array": "list", "List": "list", "Dict": "map", "Map": "map", "Any": "any", "None": "none", "boolean": "bool", "array": "list"}
 # Words from other languages, and how Ground says them.
 FOREIGN = {}
 for _ours, _theirs in {
@@ -37,8 +37,9 @@ for _ours, _theirs in {
     "if ... elif": "switch match",
     'python("module.name")': "import from include",
     'require condition, "message"': "raise throw assert",
+    "require condition": "requires assume",
     "try x` or `x ?? default": "except catch rescue",
-    "a map: {name: value}": "class struct",
+    "shape Name = {part: kind}": "class struct interface type_alias dataclass",
     "while condition upto LIMIT": "loop do until",
     "for x in list": "foreach forEach each",
     "for i, x in list": "enumerate zip",
@@ -67,12 +68,49 @@ for _ours, _theirs in {
     "read(path)` or `write(path, text)": "open",
     "stdin()": "input",
     'run(["program", "arg"])': "exec system subprocess",
-    "json_parse(s)": "loads parse",
+    "json_parse(s)": "loads parse from_json parse_json",
+    "read_json(path)": "load_json",
+    "csv_parse(s)": "from_csv parse_csv DictReader",
+    "group_by(list, x -> key)": "groupBy groupby",
+    "count_by(list, x -> key)": "Counter countBy",
+    "key_by(list, x -> key)": "keyBy index_by",
+    "max_by(list, x -> key)": "maxBy argmax",
+    "min_by(list, x -> key)": "minBy argmin",
+    "fetch(url)": "urlopen curl http_get request requests",
+    "today()": "date_today",
+    "days_between(from, to)": "date_diff datediff days_until",
+    "add_days(date, n)": "timedelta",
     "json_text(x)": "dumps stringify",
 }.items():
     for _word in _theirs.split():
         FOREIGN[_word] = _ours
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "{": "{", "}": "}"}
+
+
+class Kind:
+    """A declared kind: `[text]`, `text?`, `number 0..100`. Not a tuple, so that nothing mistakes it for a piece of program."""
+    __slots__ = ("base", "optional", "item", "low", "high", "form", "choices", "fields", "name", "rules", "quick", "key")
+
+    def __init__(self, base, optional=False, item=None, low=None, high=None, form=None, choices=None, fields=None, name=None):
+        self.base, self.optional, self.item, self.low, self.high = base, optional, item, low, high
+        self.form, self.choices, self.fields, self.name = form, choices, fields, name
+        self.quick = None  # see `quick` in builtin.py
+        self.rules = []   # [line, condition, function, its text]: what must hold between the parts of a map
+        self.key = None   # the part that no two items of a list may share
+
+    def become(self, other):
+        """Take the meaning of a shape, but keep the own `?`."""
+        for part in ("base", "item", "low", "high", "form", "choices", "fields", "rules", "key"):
+            setattr(self, part, getattr(other, part))
+        self.optional = self.optional or other.optional
+
+    def plain(self):
+        """Does the base say everything?"""
+        return not (self.optional or self.item or self.form or self.choices or self.fields is not None or self.low is not None or self.high is not None)
+
+    def known(self):
+        """The kind every value has, or None when it can vary."""
+        return None if self.optional or self.base == "any" else self.base
 
 
 class Problem(Exception):
@@ -129,10 +167,13 @@ def tokenize(src, first_line=1, inside=None):
                     buf.append(c)
                     i += 1
                 elif c == "{":
-                    j, d, quote = i + 1, 1, None
+                    j, d, quote, escaped = i + 1, 1, None, False
                     while j < n and d:
                         ch = src[j]
-                        if quote:
+                        if src.startswith('\\"', j) and quote in (None, '\\"'):  # "{m[\"key\"]}", as other languages want it
+                            quote, escaped = None if quote else '\\"', True
+                            j += 1
+                        elif quote:
                             if ch == "\\" and quote == '"':
                                 j += 1
                             elif ch == quote:
@@ -155,7 +196,8 @@ def tokenize(src, first_line=1, inside=None):
                     if buf:
                         parts.append("".join(buf))
                         buf = []
-                    parts.append(tokenize(src[i + 1:j - 1], line))
+                    piece = src[i + 1:j - 1]
+                    parts.append(tokenize(piece.replace('\\"', '"') if escaped else piece, line))
                     i = j
                 else:
                     if c == "\n":
@@ -175,8 +217,14 @@ def tokenize(src, first_line=1, inside=None):
                 j += 1
                 while j < n and src[j].isdigit():
                     j += 1
+            if j < n and src[j] in "eE":
+                k = j + 1 + (src[j + 1:j + 2] in ("+", "-"))
+                if src[k:k + 1].isdigit():
+                    j = k
+                    while j < n and src[j].isdigit():
+                        j += 1
             text = src[i:j].replace("_", "")
-            toks.append(("num", float(text) if "." in text else int(text), line))
+            toks.append(("num", int(text) if text.isdigit() else float(text), line))
             i = j
         elif c.isalpha() or c == "_":
             j = i
@@ -206,6 +254,20 @@ def CONTINUES_TOK(tok):
     return CONTINUES if tok[0] in ("op", "kw") else ()
 
 
+def promised(body, promises):
+    """Hang the `ensures` lines on every `return`."""
+    out = []
+    for s in body:
+        if s[0] == "return":
+            s = s + (promises,)
+        elif s[0] == "if":
+            s = s[:2] + ([(c, promised(b, promises)) for c, b in s[2]], promised(s[3], promises))
+        elif s[0] in ("for", "while"):
+            s = s[:4] + (promised(s[4], promises),)
+        out.append(s)
+    return out
+
+
 def called(e):
     """The names an expression calls, outermost first."""
     if isinstance(e, tuple) and e and e[0] == "call" and e[2][0] in ("name", "field"):
@@ -220,6 +282,10 @@ class Parser:
         self.t, self.p = toks, 0
         self.examples = None  # a list while inside a function
         self.loose = []       # examples written outside a function
+        self.promises = None  # `ensures` lines, likewise
+        self.kinds = {}       # `var` names with a declared kind
+        self.rules, self.ruled, self.keyed = [], [], []  # `where` and `by` in kinds
+        self.shapes, self.named = {}, []  # what `shape` lines define, and where shapes are used
 
     # -- helpers
     def at(self, *vals):
@@ -345,17 +411,27 @@ class Parser:
             gives = self.kind() if self.take("->") else None
             effect = bool(self.take("effect"))
             self.opened()
-            self.examples = []
+            self.examples, self.promises, outer, self.kinds = [], [], self.kinds, {}
             body = self.block(line, name)
             examples, self.examples = self.examples, None
+            promises, self.promises, self.kinds = self.promises, None, outer
+            if promises:
+                if not body or body[-1][0] != "return":
+                    body.append(("return", line, ("lit", line, None)))
+                body = promised(body, promises)
             self.close(name, line)
             return ("fn", line, name, params, effect, examples, body, gives)
         if self.at("let", "var"):
             kind = self.next()[1]
             name = self.name(f"after `{kind}`")
+            spec = self.kind() if self.take(":") else None
             self.need("=", f"after `{kind} {name}`")
             value = self.expr()
             self.eol()
+            if spec:
+                value = ("check", line, value, spec, name)
+                if kind == "var":
+                    self.kinds[name] = spec
             return ("let", line, name, value, kind == "var")
         if self.take("if"):
             arms, other = [], []
@@ -408,8 +484,7 @@ class Parser:
             return ("show", line, value, limit)
         if self.take("require"):
             cond = self.expr()
-            self.need(",", "after the `require` condition", 'say what went wrong: `require n > 0, "n must be positive"`')
-            msg = self.expr()
+            msg = self.expr() if self.take(",") else ("lit", line, "what this line requires does not hold")
             self.eol()
             return ("require", line, cond, msg)
         if self.take("use"):
@@ -431,6 +506,32 @@ class Parser:
             self.eol()
             (self.loose if self.examples is None else self.examples).append((line, call, want))
             return ("skip", line)
+        if self.t[self.p][:2] == ("name", "shape") and self.t[self.p + 1][0] == "name":
+            self.next()
+            name = self.next()[1]
+            if not top:
+                raise Problem("syntax", "`shape` belongs at the top of the file, not inside a block", line)
+            if not name[:1].isupper() or name in KIND_WORDS:
+                raise Problem("syntax", f"`{name}` cannot name a shape", line, "begin it with a capital letter: `shape Row = {...}`")
+            if name in self.shapes:
+                raise Problem("syntax", f"the shape `{name}` is already defined", line, "rename one of them")
+            self.need("=", f"after `shape {name}`", f"write `shape {name} = {{name: text, age: int 0..}}`")
+            shape = self.shapes[name] = self.kind()
+            if self.t[self.p][:2] == ("name", "where"):
+                at = self.next()[2]
+                if shape.fields is None:
+                    raise Problem("syntax", "`where` compares the parts of a map", at, "write `shape Trip = {start: date, end: date} where start <= end`")
+                shape.rules.append([at, self.expr(), None, ""])
+                if shape not in self.ruled:
+                    self.ruled.append(shape)
+            self.eol()
+            return ("skip", line)
+        if self.take("ensures"):
+            if self.promises is None:
+                raise Problem("syntax", "`ensures` belongs inside a function", line)
+            self.promises.append((line, self.expr()))
+            self.eol()
+            return ("skip", line)
         e = self.expr()
         if self.at("+=", "-=", "*=", "/="):
             op = self.next()[1][0]
@@ -438,28 +539,94 @@ class Parser:
                 raise Problem("syntax", "cannot assign to this expression", line)
             value = ("bin", line, op, e, self.expr())
             self.eol()
-            return ("set", line, e, value)
+            return ("set", line, e, self.kept(e, value))
         if self.at("="):
             self.next()
             if e[0] not in ("name", "index", "field"):
                 raise Problem("syntax", "cannot assign to this expression", line)
             value = self.expr()
             self.eol()
-            return ("set", line, e, value)
+            return ("set", line, e, self.kept(e, value))
         self.eol()
         return ("expr", line, e)
 
-    def kind(self):
-        """`text`, `number?`, `[text]` ... as (base, may be none, kind of the items)"""
-        if self.take("["):
-            item = self.kind()
-            self.need("]", "to close the kind of a list")
-            return ("list", bool(self.take("?")), item)
+    def kept(self, e, value):
+        spec = self.kinds.get(e[2]) if e[0] == "name" else None
+        return ("check", e[1], value, spec, e[2]) if spec else value
+
+    def bound(self):
+        sign = -1 if self.take("-") else 1
         k, v, line = self.next()
-        if v not in KINDS:
+        if k != "num":
             self.p -= 1
-            raise Problem("syntax", f"expected a kind, found {self.found()}", line, f"write `{KIND_WORDS[v]}`" if v in KIND_WORDS else "the kinds are " + ", ".join(KINDS) + ", also [text] for a list of texts and text? for text or none")
-        return (v, bool(self.take("?")), None)
+            raise Problem("syntax", f"expected a number in a range, found {self.found()}", line, "write `number 0..100`, `number 0..` or `number ..100`")
+        return sign * v
+
+    def kind(self):
+        """`text`, `number? 0..5`, `[text]`, `{name: text, age: int 0..}`, `"yes" | "no"` or the name of a shape."""
+        k, v, line = self.next()
+        if v == "[" and k == "op":
+            out = Kind("list", item=self.kind())
+            if self.take("by"):
+                out.key = self.name("after `by`")
+                self.keyed.append((out, line))
+            self.need("]", "to close the kind of a list")
+        elif v == "{" and k == "op":
+            outer, self.rules = self.rules, []
+            out = Kind("map", fields=dict(self.items("}", self.part)))
+            out.rules, self.rules = self.rules, outer
+            if out.rules:
+                self.ruled.append(out)
+        elif k in ("str", "raw"):
+            self.p -= 1
+            choices = []
+            while True:
+                k, v, line = self.next()
+                if k not in ("str", "raw") or k == "str" and (len(v) > 1 or v and not isinstance(v[0], str)):
+                    self.p -= 1
+                    raise Problem("syntax", f"expected one of the allowed texts, found {self.found()}", line, 'write `"yes" | "no"`')
+                choices.append(v if k == "raw" else v[0] if v else "")
+                if not self.take("|"):
+                    break
+            out = Kind("text", choices=choices)
+        elif k == "name" and v in KINDS:
+            base = {"int": "number", "date": "text", "time": "text"}.get(v, v)
+            out = Kind(base, form=v if base != v else None)
+        elif k == "name" and v[:1].isupper() and v not in KIND_WORDS:
+            out = Kind("any", name=v)  # filled in when the whole file is known
+            self.named.append((out, line))
+        else:
+            self.p -= 1
+            raise Problem("syntax", f"expected a kind, found {self.found()}", line, f"write `{KIND_WORDS[v]}`" if v in KIND_WORDS else "the kinds are " + ", ".join(KINDS) + ', also [text] for a list of texts, text? for text or none, {name: text} for a map, "a" | "b" for certain texts, and shapes you name with `shape Row = {...}`')
+        out.optional = bool(self.take("?"))
+        if out.base == "number" and (self.at("..", "-") or self.t[self.p][0] == "num"):
+            out.low = None if self.at("..") else self.bound()
+            self.need("..", "in a range", f"write `{v} 0..100`, `{v} 0..` or `{v} ..100`")
+            out.high = self.bound() if self.at("-") or self.t[self.p][0] == "num" else None
+            if out.low is not None and out.high is not None and out.low > out.high:
+                raise Problem("syntax", f"the range {out.low}..{out.high} is empty", line, "put the smaller number first")
+            out.optional = bool(self.take("?")) or out.optional
+        return out
+
+    def part(self):
+        k, v, line = self.next()
+        if k == "str" and len(v) == 1 and isinstance(v[0], str):
+            v = v[0]
+        elif k not in ("name", "kw", "raw"):
+            raise Problem("syntax", "expected the name of a part of the map", line, "write `{name: text, age: int 0..}`")
+        optional = self.take("?")
+        self.need(":", "after the name of a part", "write `{name: text, age: int 0..}`")
+        kind = self.kind()
+        kind.optional = kind.optional or bool(optional)
+        if self.t[self.p][:2] == ("name", "where"):
+            self.rules.append([self.next()[2], self.expr(), None, ""])
+        return v, kind
+
+    def as_kind(self, e):
+        while self.at("as"):
+            line = self.next()[2]
+            e = ("as", line, e, self.kind())
+        return e
 
     # -- expressions, loosest first
     def expr(self):
@@ -518,7 +685,7 @@ class Parser:
         left = self.binary(0)
         if self.at("??"):
             line = self.next()[2]
-            return ("fallback", line, left, self.fallback())
+            return ("fallback", line, left, self.expr() if self.at("guess", "settle") else self.fallback())
         return left
 
     LEVELS = [("or",), ("and",), None, ("==", "!=", "<", "<=", ">", ">=", "in", "matches"), ("+", "-"), ("*", "/", "//", "%")]
@@ -544,7 +711,7 @@ class Parser:
                 right = self.binary(level + 1)
                 left = ("logic" if level < 2 else "bin", line, op, left, right)
             else:
-                return left
+                return self.as_kind(left) if level == 4 else left
             if level == 3:
                 if self.at(*ops):
                     raise Problem("syntax", "comparisons cannot be chained", self.line(), "write `a < b and b < c`")
@@ -556,7 +723,7 @@ class Parser:
             return ("bin", line, "-", ("lit", line, 0), self.unary())
         if self.at("try"):
             line = self.next()[2]
-            return ("try", line, self.unary())
+            return ("try", line, self.as_kind(self.unary()))
         return self.postfix()
 
     def postfix(self):
@@ -619,7 +786,8 @@ class Parser:
             if isinstance(part, str):
                 out.append(part)
             else:
-                sub = Parser(part)
+                sub = Parser(soften(part, False))
+                sub.named, sub.ruled, sub.keyed = self.named, self.ruled, self.keyed
                 out.append(sub.expr())
                 sub.skip_nl()
                 if sub.t[sub.p][0] != "eof":
@@ -651,5 +819,16 @@ class Parser:
         raise Problem("syntax", f"expected a value, found {self.found()}", line, fix)
 
 
+def soften(toks, line_start=True):
+    """`end`, `example`, `use` and `ensures` only mean something at the start of a line. Elsewhere they are names."""
+    for i, t in enumerate(toks):
+        if t[0] == "kw" and t[1] in ("end", "example", "use", "ensures"):
+            first = toks[i - 1][0] == "nl" if i else line_start
+            if not first or t[1] == "end" and toks[i + 1][0] == "op" and toks[i + 1][1] in ("=", "+=", "-=", "*=", "/=", ".", "["):
+                toks[i] = ("name", *t[1:])
+    return toks
+
+
 def parse(src):
-    return Parser(tokenize(src)).program()
+    p = Parser(soften(tokenize(src)))
+    return p.program(), p

@@ -136,18 +136,18 @@ fn calls(evs)
 end calls
 
 fn root() effect
-  let r = run(["git", "rev-parse", "--show-toplevel"]) ?? {code: 1, out: ""}
+  let r = run_status(["git", "rev-parse", "--show-toplevel"]) ?? {code: 1, out: ""}
   return if r.code == 0 then trim(r.out) else absolute(cwd())
 end root
 
 fn git(args_, dir) effect
-  let r = run(["git", "-c", "core.quotepath=off"] + args_, dir)
+  let r = run_status(["git", "-c", "core.quotepath=off"] + args_, dir)
   require r.code == 0, "git {args_[0]}: {trim(r.err)}"
   return r.out
 end git
 
 fn has_head(dir) effect
-  return (run(["git", "rev-parse", "--verify", "-q", "HEAD"], dir)).code == 0
+  return (run_status(["git", "rev-parse", "--verify", "-q", "HEAD"], dir)).code == 0
 end has_head
 
 fn untracked(dir) effect

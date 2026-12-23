@@ -58,6 +58,8 @@ def look(e, u, bound, free, fns):
                         fns.append(g)
                     continue
             look(a, u, bound, free, fns)
+    elif k in ("check", "as"):
+        look(e[2], u, bound, free, fns)
     elif k in ("field", "index"):
         look(e[2], u, bound, free, fns)
         if k == "index":
@@ -95,6 +97,7 @@ def statements(body, u, bound, free, fns, inside_function):
             if not inside_function:
                 raise Closed
             look(s[2], u, bound, free, fns)
+            look([p for _, p in s[3]] if len(s) > 3 else [], u, bound | {"result"}, free, fns)
         else:
             look(s, u, bound, free, fns)
 

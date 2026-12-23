@@ -1,7 +1,7 @@
 """ground fmt: indentation and blank lines. It never changes what a program means, and checks that itself."""
 import sys
 
-from .syntax import CONTINUES, Problem, tokenize
+from .syntax import CONTINUES, soften, Problem, tokenize
 
 
 def meaning(src):
@@ -13,7 +13,7 @@ def meaning(src):
 def tidy(src):
     inside = set()
     by_line = {}
-    for tok in tokenize(src, inside=inside):
+    for tok in soften(tokenize(src, inside=inside)):
         if tok[0] not in ("nl", "eof"):
             by_line.setdefault(tok[2], []).append(tok)
     out, level, depth, previous = [], 0, 0, None

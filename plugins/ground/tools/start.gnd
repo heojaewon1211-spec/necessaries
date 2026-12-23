@@ -11,7 +11,7 @@ end is_secret
 fn main() effect
   let hook = json_parse(stdin()) ?? {}
   let where = path_join(state_dir(hook.session_id ?? session_id()), "start.json")
-  if exists(where) or (run(["git", "rev-parse", "--git-dir"]) ?? {code: 1}).code != 0
+  if exists(where) or (run_status(["git", "rev-parse", "--git-dir"]) ?? {code: 1}).code != 0
     exit(0)
   end if
   let dir = root()

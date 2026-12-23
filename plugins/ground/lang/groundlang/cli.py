@@ -22,13 +22,15 @@ HELP = """Ground {v}, a language for code written by an AI
   ground fmt FILE...         fix indentation          --check   only report, change nothing
   ground -c 'CODE'           run a piece of code
   ground needs FILE          list the files, programs and Python functions it would use
+  ground learn               small exercises for beginners
   ground repl                try things line by line
   ground guide               the whole language on one page
 
-A program may not write files, run programs or call Python (except math) unless you say so.
+A program may not write files, run programs, use the network or call Python (except math) unless you say so.
 These go before the file name, and work with run, test, repl and -c:
 
   --allow-write=DIR,FILE     --allow-run=git,"npm test"     --allow-python=statistics
+  --allow-net=api.example.com
   --allow-read=DIR           read only there; without it, reading is free
   --allow-all                no limits
 """
@@ -195,6 +197,10 @@ def variants(node):
     if not isinstance(node, tuple) or not node:
         return
     k = node[0]
+    if k == "return" and len(node) > 3:  # the promises are the test, not the thing tested
+        for line, what, new in variants(node[:3]):
+            yield line, what, new + node[3:]
+        return
     if k in ("bin", "logic") and len(node) == 5 and node[2] in SWAPS:
         yield node[1], f"`{node[2]}` became `{SWAPS[node[2]]}`", node[:2] + (SWAPS[node[2]],) + node[3:]
     elif k == "lit" and len(node) == 3 and node[2].__class__ is int:
@@ -244,6 +250,25 @@ def weak_examples(units):
     return tried, out
 
 
+def promises(main):
+    """Look for inputs that break an `ensures`. Prints what was tried and returns the counterexamples."""
+    from .trial import attack
+    sys.setrecursionlimit(20000)
+    machine, broken = Machine(), []
+    constants(family(main), machine)
+    for f in main.own:
+        found = attack(f, main, machine)
+        if not found:
+            continue
+        tried, refused, complete, problem = found
+        if problem:
+            broken.append(problem)
+        else:
+            print(f"{where(Problem('', '', file=main))}: `{f.name}` kept its promises for {'every one of' if complete else 'all of'} {tried} {'whole-number ' if complete else ''}inputs"
+                  + (f" ({refused} of them refused)" if refused else "") + ("" if complete else "; tested, not proved"))
+    return broken
+
+
 def test(paths, strong):
     code = 0
     for path in paths:
@@ -251,16 +276,19 @@ def test(paths, strong):
         main = prepare(path)
         units = family(main)
         passed, failed = run_examples(units, main)
+        broken = [] if failed else promises(main)
+        for p in broken:
+            print(report(p))
         for p in failed:
             print(report(p))
-        if strong and not failed:
+        if strong and not failed and not broken:
             tried, weak = weak_examples([main])
             for p in weak:
                 print(report(p))
             print(f"{path}: {tried - len(weak)} of {tried} small mistakes would be noticed")
             code = code or (1 if weak else 0)
-        print(f"{path}: {passed} example(s) passed, {len(failed)} failed")
-        code = 1 if failed else code
+        print(f"{path}: {passed} example(s) passed, {len(failed)} failed" + (f", {len(broken)} promise(s) broken" if broken else ""))
+        code = 1 if failed or broken else code
     return code
 
 
@@ -306,34 +334,33 @@ def needs(path, as_data):
     return 0
 
 
-def repl():
-    from .check import Checker
-    print(f"Ground {__version__}. Type an expression or a statement; empty line or Ctrl-D to leave.")
-    unit = Unit("repl", src="")
-    machine, checker, buffer = Machine(), Checker(unit), ""
-    unit.globals = {None: frozenset()}
-    sys.setrecursionlimit(20000)
-    while True:
+class Session:
+    """Runs statements one after another, keeping what they define."""
+
+    def __init__(self):
+        from .check import Checker
+        self.unit = Unit("repl", src="")
+        self.machine, self.checker, self.buffer = Machine(), Checker(self.unit), ""
+        self.unit.globals = {None: frozenset()}
+        sys.setrecursionlimit(20000)
+
+    def feed(self, line):
+        """Take one line. Returns True while a block is still open."""
+        from .syntax import parse
+        self.buffer += line + "\n"
         try:
-            line = input("... " if buffer else "> ")
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
-        if not buffer and not line.strip():
-            return 0
-        buffer += line + "\n"
-        try:
-            piece = Unit("repl", src="")
-            from .syntax import parse
-            nodes = separate(parse(buffer))
+            nodes, parsed = parse(self.buffer)
+            self.unit.shapes.update(parsed.shapes)
+            self.unit.settle_kinds(parsed)
+            nodes = separate(nodes)
         except Problem as p:
             if line.strip() and ("never closed" in p.message or "end of file" in p.message):
-                continue
-            p.file, buffer = None, ""
+                return True
+            p.file, self.buffer = None, ""
             print(report(p))
-            continue
-        unit.lines, buffer, unit.problems = buffer.splitlines(), "", []
-        del piece
+            return False
+        unit, checker = self.unit, self.checker
+        unit.lines, self.buffer, unit.problems = self.buffer.splitlines(), "", []
         for s in nodes:
             if s[0] == "use":
                 print("`use` works in files, not here")
@@ -358,16 +385,81 @@ def repl():
                 break
             try:
                 if s[0] == "expr":
-                    v = machine.expr(s[2], unit)(unit.globals)
+                    v = self.machine.expr(s[2], unit)(unit.globals)
                     if strip(v)[0] is not None:
-                        machine.show(v, 40)
+                        self.machine.show(v, 40)
                 elif s[0] != "fn":
-                    machine.block([s], unit)(unit.globals)
+                    self.machine.block([s], unit)(unit.globals)
             except Problem as p:
                 p.values = None
                 print(report(p))
-            except SystemExit:
+        return False
+
+
+def ask(more):
+    try:
+        return input("... " if more else "> ")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+def repl():
+    print(f"Ground {__version__}. Type an expression or a statement; empty line or Ctrl-D to leave. New here? Type learn.")
+    session, more = Session(), False
+    while True:
+        line = ask(more)
+        if line is None or not more and not line.strip():
+            return 0
+        if line.strip() == "learn" and not more:
+            return learn()
+        try:
+            more = session.feed(line)
+        except SystemExit:
+            return 0
+
+
+def learn():
+    import contextlib
+    import io
+    import locale
+    from .lessons import EN, KO, LESSONS
+    spoken = " ".join(str(x) for x in (os.environ.get("LC_ALL"), os.environ.get("LANG"), locale.getlocale()[0])).lower()
+    korean = "ko" in spoken.replace("_", " ").replace(".", " ").split() or "korean" in spoken
+    say = KO if korean else EN
+    print(say["hello"])
+    for n, (ko, en, answer, wanted) in enumerate(LESSONS, 1):
+        title, know, task = ko if korean else en
+        print(f"\n[{n}/{len(LESSONS)}] {title}\n{know}\n\n=> {task}")
+        session, shown, more = Session(), "", False
+        while True:
+            line = ask(more)
+            if line is None or line.strip() in say["quit"]:
                 return 0
+            if line.strip() in say["next"]:
+                break
+            if line.strip() in say["answer"]:
+                print(answer)
+                continue
+            if not line.strip() and not more:
+                continue
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                try:
+                    more = session.feed(line)
+                except SystemExit:
+                    pass
+            new = out.getvalue()
+            if more or (not new and not line.strip().startswith("show")):
+                continue  # a definition, or a block that is still open
+            shown = new.strip()
+            if shown == wanted:
+                print(f"{shown}\n{say['right']}")
+                break
+            print(f"{say['wrong']}\n{shown or say['nothing']}\n{say['wanted']}\n{wanted}")
+            session = Session()
+    print("\n" + say["done"])
+    return 0
 
 
 def options(argv, known):
@@ -390,6 +482,8 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    if not argv and sys.stdin and sys.stdin.isatty():  # also what a double click on the program does
+        argv = ["repl"]
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(HELP.format(v=__version__))
         return 0
@@ -407,6 +501,8 @@ def main(argv=None):
             with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDE.md"), encoding="utf-8") as f:
                 print(f.read().rstrip())
             return 0
+        if verb == "learn":
+            return learn()
         if verb == "repl":
             options(early + argv, ["--allow-"])
             return repl()

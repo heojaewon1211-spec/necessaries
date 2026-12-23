@@ -5,7 +5,7 @@ import sys
 from . import builtin as B
 from .builtin import Failure, bug, kind, text
 from .check import Function, arrange, function, infer, target
-from .machine import DEFAULT, arith, boolean, equal, index, inside, less, match, put, render, too_long
+from .machine import DEFAULT, arith, boolean, equal, index, inside, keep_promise, less, match, put, render, rounds, too_long
 from .syntax import Problem
 
 FILE = "<ground>"
@@ -87,8 +87,8 @@ def truth(v, name):
 
 RUNTIME = {"_call": call, "_fallback": fallback, "_attempt": attempt, "_settle": settle, "_put": put, "_one": one, "_two": two,
            "_range": counting, "_show": show, "_failed": failed, "_not_list": not_list, "_truth": truth, "_text": text, "_bool": boolean,
-           "_eq": equal, "_less": less, "_arith": arith, "_in": inside, "_match": match, "_index": index, "_check": B.check_kind,
-           "_too_long": too_long, "_D": DEFAULT, "_NUM": (int, float), "_SIZED": (str, list, dict)}
+           "_eq": equal, "_less": less, "_arith": arith, "_in": inside, "_match": match, "_index": index, "_check": B.check_kind, "_as": B.read_as, "_promise": keep_promise,
+           "_too_long": too_long, "_rounds": rounds, "_D": DEFAULT, "_NUM": (int, float), "_SIZED": (str, list, dict)}
 
 
 def names_in(node, out):
@@ -194,7 +194,7 @@ class Compiler:
                 if spec:
                     self.check(f.line, "v_" + p, spec, f"`{f.name}`: `{p}`")
                 self.mixed.add(p)
-                self.kinds[p] = spec[0] if spec and not spec[1] and spec[0] != "any" else None
+                self.kinds[p] = spec.known() if spec else None
             self.block(f.body)
             if f.gives:
                 self.emit(f.line, f"return _check(None, {self.const(f.gives)}, {f'the result of `{f.name}`'!r})")
@@ -203,10 +203,9 @@ class Compiler:
         self.settle_kinds(build)
 
     def check(self, line, name, spec, what):
-        base, optional, item = spec
         test = {"text": f"{name}.__class__ is not str", "number": f"{name}.__class__ not in _NUM", "bool": f"{name}.__class__ is not bool",
-                "map": f"{name}.__class__ is not dict", "list": f"{name}.__class__ is not list"}.get(base)
-        test = "True" if optional or item or not test else test
+                "map": f"{name}.__class__ is not dict", "list": f"{name}.__class__ is not list"}.get(spec.base)
+        test = "True" if not spec.plain() or not test else test
         self.emit(line, f"if {test}: _check({name}, {self.const(spec)}, {what!r})")
 
     def top(self, u, only_constants):
@@ -300,7 +299,7 @@ class Compiler:
             self.nest(s[4], line)
         elif k == "while":
             most, n = self.temp(), self.temp()
-            self.emit(line, f"{most} = {self.expr(s[3])}; {n} = 0")
+            self.emit(line, f"{most} = _rounds({self.expr(s[3])}); {n} = 0")
             self.emit(line, f"while {self.cond(s[2], 'a `while` condition')}:")
             self.pad += 1
             self.emit(line, f"if {n} >= {most}: raise _too_long({most})")
@@ -309,6 +308,14 @@ class Compiler:
             self.nest(s[4], line)
         elif k == "return":
             value = self.expr(s[2])
+            if len(s) > 3:
+                self.emit(line, f"v_result = {value}")
+                saved = self.where, self.kinds
+                self.where, self.kinds = {**saved[0], "result": "v_result"}, {**saved[1], "result": self.infer(s[2])}
+                for at, promise in s[3]:
+                    self.emit(at, f"_promise({self.cond(promise, 'an `ensures` promise')}, v_result, {at})")
+                self.where, self.kinds = saved
+                value = "v_result"
             if self.fn.gives:
                 value = f"_check({value}, {self.const(self.fn.gives)}, {f'the result of `{self.fn.name}`'!r})"
             self.emit(line, f"return {value}")
@@ -357,6 +364,12 @@ class Compiler:
 
     def e_try(self, e):
         return f"_attempt(lambda: {self.expr(e[2])})"
+
+    def e_as(self, e):
+        return f"_as({self.expr(e[2])}, {self.const(e[3])})"
+
+    def e_check(self, e):
+        return f"_check({self.expr(e[2])}, {self.const(e[3])}, {f'`{e[4]}`'!r})"
 
     def e_settle(self, e):
         return f"_settle({self.expr(e[2])}, {self.expr(e[3])})"
@@ -443,7 +456,7 @@ class Compiler:
         if name == "len":
             t = self.temp()
             return f"(len({t}) if ({t} := {self.expr(args[0])}).__class__ in _SIZED else b_len({t}))"
-        if name in ("map", "filter", "any", "all") and args[1][0] == "lambda" and len(args[1][2]) == 1:
+        if name in ("map", "filter", "any", "all") and len(args) == 2 and args[1][0] == "lambda" and len(args[1][2]) == 1:
             t, p, body = self.temp(), args[1][2][0], args[1][3]
             source = self.expr(args[0])
 

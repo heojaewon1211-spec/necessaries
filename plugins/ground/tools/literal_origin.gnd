@@ -108,7 +108,7 @@ fn main() effect
   for value, info in found
     let where = join(slice(info.places, 0, 3), ", ") + (if len(info.places) > 3 then " and {len(info.places) - 3} more" else "")
     let row = "  {clip(value, 80)}  ({info.what})  {where}"
-    if committed and (run(["git", "grep", "-qwF", "-e", value, base], dir)).code == 0
+    if committed and (run_status(["git", "grep", "-qwF", "-e", value, base], dir)).code == 0
       push(groups.repo, row)
     else
       let o = origin_of(value, evs, inputs)

@@ -115,8 +115,15 @@ def mark(fr, names, why):
                 fr[n] = wrap(fr[n], why)
 
 
+def rounds(n):
+    if n.__class__ is not int and n.__class__ is not float:
+        raise bug(f"`upto` needs a number, got {kind(n)}")
+    return n
+
+
 def render(v, limit):
     """The lines `show` prints. It always admits to what it leaves out."""
+    rounds(limit)
     if v.__class__ is str and "\n" not in v and limit > 0:
         return [v], 1
     rows = [text(x) for x in v] if isinstance(v, list) else [text(v)]
@@ -208,6 +215,11 @@ def boolean(v, what):
     raise bug(f"{what} must be true or false, got {kind(v)}", TRUTH.get(kind(v)))
 
 
+def keep_promise(kept, result, line, unit=None):
+    if not kept:
+        raise Problem("ensures", f"this promise does not hold for the result {text(result)[:60]}", line, "correct the function, or the promise if that is what is wrong", unit)
+
+
 def too_long(most):
     return Problem("limit", f"the loop is still going after its limit of {most} rounds", None, "the condition may never become false; if it is right, raise `upto`")
 
@@ -279,7 +291,7 @@ class Machine:
                     v, w = strip(a)
                     why |= w
                     plain.append(v)
-            if why and f.bname in ("write", "run"):
+            if why and f.bname in ("write", "run", "run_status", "fetch"):
                 if self.strict:
                     raise Problem("guess", f"--strict: `{f.bname}` would use an unverified value ({sorted(why)[0][1]}: {sorted(why)[0][2]})", None, "verify it, then use `settle x by evidence`")
                 for w in sorted(why):
@@ -426,7 +438,7 @@ class Machine:
             def go(fr):
                 if native and not self.pc and native(fr):
                     return
-                most, n = strip(limit(fr))[0], 0
+                most, n = rounds(strip(limit(fr))[0]), 0
                 while True:
                     v, why = strip(cond(fr))
                     mark(fr, touched, why)
@@ -445,9 +457,20 @@ class Machine:
             go = self.looped(touched, go)
         elif k == "return":
             value = self.expr(s[2], u)
+            promises = [(line, self.expr(e, u)) for line, e in s[3]] if len(s) > 3 else ()
 
             def go(fr):
-                raise Return(wrap(value(fr), self.pc))
+                v = value(fr)
+                if promises:
+                    fr["result"] = v
+                    for line, holds in promises:
+                        try:
+                            kept = boolean(strip(holds(fr))[0], "an `ensures` promise")
+                        except Problem as p:
+                            p.line = p.line or line
+                            raise
+                        keep_promise(kept, strip(v)[0], line, u)
+                raise Return(wrap(v, self.pc))
         elif k == "break":
             def go(fr):
                 raise Break
@@ -579,6 +602,21 @@ class Machine:
                 except Failure as p:
                     return {"ok": False, "value": None, "reason": p.message}
             return attempt
+        if k == "check":
+            a, spec, what = self.expr(e[2], u), e[3], f"`{e[4]}`"
+
+            def check(fr):
+                v = a(fr)
+                B.check_kind(strip(v)[0], spec, what)
+                return v
+            return check
+        if k == "as":
+            a, spec = self.expr(e[2], u), e[3]
+
+            def change(fr):
+                v, why = strip(a(fr))
+                return wrap(B.read_as(v, spec), why)
+            return change
         if k == "guess":
             a, b = self.expr(e[2], u), self.expr(e[3], u)
             place = f"{os.path.basename(u.path)}:{line}"
