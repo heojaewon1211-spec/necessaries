@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "necessaries": {
+      "source": {
+        "source": "github",
+        "repo": "heojaewon1211-spec/necessaries"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "ground@necessaries": true
+  }
+}
