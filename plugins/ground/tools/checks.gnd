@@ -1,0 +1,59 @@
+# Recognising test, lint, type and build commands, and their outcome.
+use "trail.gnd"
+
+let CHECKER = '\b(pytest|unittest|tox|jest|vitest|mocha|playwright test|cypress run|(?:npm|pnpm|yarn|bun)(?: run)? (?:test|lint|build|check|typecheck)\S*|go (?:test|vet|build)|cargo (?:test|check|clippy|build)|make (?:test|check|lint|build)|tsc|mypy|pyright|ruff|eslint|flake8|gradlew? \S+|mvn \S+|dotnet (?:test|build)|rspec|phpunit|ctest|swift test|mix test|ground\.py test)\b'
+
+# Quoted text and heredoc bodies become placeholders, so symbols inside them are not read as shell syntax.
+fn masked(cmd)
+  example masked("grep 'a|b' x") is "grep Q x"
+  example masked("cat <<'E'\na | b\nE\nls") is "cat H\nls"
+  let no_docs = sub('(?s)<<-?\s*[' + "'" + '"]?(\w+)[' + "'" + '"]?.*?\n\s*\1(?=\n|$)', "H", cmd)
+  return sub('"(?:\\.|[^"\\])*"|' + "'[^']*'", "Q", no_docs)
+end masked
+
+fn checker(cmd)
+  example checker("cd a && python -m pytest -q | tail -3") is "pytest"
+  example checker("git commit -m 'run pytest'") is ""
+  example checker("pip install pytest") is ""
+  example checker("npm test") is "npm test"
+  for part in split(sub('&&|\|\||[;\n|]', "\0", masked(cmd)), "\0")
+    if not (part matches '\b(install|add|grep|rg|which|cat|echo|uninstall|find|ls)\b')
+      for m in find_all(CHECKER, part)
+        return m.groups[0]
+      end for
+    end if
+  end for
+  return ""
+end checker
+
+# The command without parts that only shape its output.
+fn command_key(cmd)
+  example command_key("cd /a && pytest -q x.py 2>&1 | tail -5") is "pytest -q x.py"
+  example command_key("pytest  -q x.py") is "pytest -q x.py"
+  let one = sub('^\s*cd\s+\S+\s*(&&|;)\s*', "", cmd)
+  let cut = sub('\s*(\d?>&\d|&>\s*\S+|\d?>\s*\S+|\|\s*(tail|head|tee|grep|cat|sed|less)\b.*|;\s*echo\b.*|\|\|\s*true.*)', "", one)
+  return trim(sub('\s+', " ", cut))
+end command_key
+
+fn says_failed(out)
+  example says_failed("3 passed, 1 failed") is true
+  example says_failed("3 passed, 0 failed") is false
+  example says_failed("--- FAIL: TestA") is true
+  example says_failed("error TS2322: no") is true
+  example says_failed("all good") is false
+  return out matches '(?m)(?<![\d.])[1-9]\d* (failed|failing|errors?)\b|^FAILED|^--- FAIL|^FAIL\b|^E  +\S|error TS\d+|^error(\[E\d+\])?:|Traceback \(most recent|FAILED \((failures|errors)|BUILD FAILED'
+end says_failed
+
+fn says_passed(out)
+  example says_passed("== 3 passed in 0.1s ==") is true
+  example says_passed("Ran 3 tests\n\nOK") is true
+  example says_passed("collecting") is false
+  return out matches '(?m)\b\d+ (passed|passing)\b|^OK\b|^ok\s|test result: ok|Success: no issues|All checks passed|BUILD SUCCESS|0 errors'
+end says_passed
+
+fn outcome(call_)
+  example outcome({error: false, text: "1 failed"}) is "red"
+  example outcome({error: false, text: ""}) is "green"
+  example outcome({error: true, text: ""}) is "red"
+  return if call_.error or says_failed(call_.text) then "red" else "green"
+end outcome

@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lang/ground.py\" run \"${CLAUDE_PLUGIN_ROOT}/tools/start.gnd\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/lang/ground.py\" run \"${CLAUDE_PLUGIN_ROOT}/tools/after_tool.gnd\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

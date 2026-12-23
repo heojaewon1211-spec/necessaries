@@ -1,0 +1,56 @@
+# Names in a draft reply that its reader has never been shown. Usage: DRAFT_FILE, or the draft on stdin
+use "trail.gnd"
+
+fn names_in(draft)
+  example names_in("Ran `tests/a.py`, set MAX_RETRY and fooBar.") is ["tests/a.py", "MAX_RETRY", "fooBar"]
+  example names_in("The JSON API is fine") is []
+  let ticked = map(find_all('`([^`\n]{2,60})`', draft), m -> m.groups[0])
+  let prose = sub('(?s)```.*?```|`[^`\n]*`', " ", draft)
+  let coined = map(find_all('\b(?:[a-z]+[A-Z]\w*|[A-Za-z]+_\w+|[A-Z][a-z]+[A-Z]\w+)\b|(?<![\w/])[\w.-]+/[\w./-]+\w', prose), m -> m.text)
+  return unique(ticked + coined)
+end names_in
+
+fn who_saw(name, evs)
+  example who_saw("x1", [{what: "user", text: "use X1"}]) is "user"
+  example who_saw("x1", [{what: "say", text: "x1 is a cache"}]) is "told"
+  example who_saw("x1", [{what: "result", text: "x1"}]) is "claude"
+  example who_saw("x1", []) is "nobody"
+  let n = lower(name)
+  var best = "nobody"
+  for e in evs
+    let said = if e.what == "call" then json_text(e.input) else e.text
+    if n in lower(said)
+      if e.what == "user"
+        return "user"
+      elif e.what == "say"
+        best = "told"
+      elif best == "nobody"
+        best = "claude"
+      end if
+    end if
+  end for
+  return best
+end who_saw
+
+fn main() effect
+  let argv = args()
+  let draft = if len(argv) > 0 then read(argv[0]) else stdin()
+  let evs = events()
+  # The command that carries the draft is itself in the trail; it must not count as a sighting.
+  let before = filter(evs, e -> e.what != "call" or "reader_gap" not in json_text(e.input))
+  let groups = {user: [], told: [], claude: [], nobody: []}
+  for name in names_in(draft)
+    push(groups[who_saw(name, before)], "  {name}")
+  end for
+  show "{len(names_in(draft))} name(s): the user used {len(groups.user)}, {len(groups.told)} were in earlier replies, {len(groups.claude) + len(groups.nobody)} are new to the reader"
+  if len(groups.claude) > 0
+    show "\nOnly Claude has seen these (in tool output or its own commands):"
+    show groups.claude upto 40
+  end if
+  if len(groups.nobody) > 0
+    show "\nThese appear nowhere in the session:"
+    show groups.nobody upto 40
+  end if
+end main
+
+main()

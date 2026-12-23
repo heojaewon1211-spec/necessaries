@@ -1,0 +1,135 @@
+# For each concrete value in the diff: where did it come from? Usage: [--base REV] [--tests] [--all]
+use "trail.gnd"
+
+let ORDINARY = ["100", "128", "200", "201", "204", "255", "256", "300", "301", "302", "304", "360", "365", "400", "401", "403", "404", "409", "422", "429", "500", "502", "503", "504", "512", "1000", "1024", "2048", "4096", "10000", "100000", "1000000", "0.5", "1.0", "0.0", "2.0", "0.1", "127.0.0.1", "0.0.0.0", "HEAD", "TODO", "README", "UTF_8", "utf-8"]
+
+let SHAPES = [
+  {what: "url", re: 'https?://[^\s"' + "'" + '`<>)\]}\\]+'},
+  {what: "email", re: '[\w.+-]+@[\w-]+\.[A-Za-z][\w.]+'},
+  {what: "id", re: '\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'},
+  {what: "hash", re: '\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,64}\b'},
+  {what: "version", re: '\bv?\d+\.\d+\.\d+(?:[-.][\w.]*\w)?\b'},
+  {what: "model or image", re: '(?<![\w.-])[a-z]{2,}[a-z0-9]*(?:[-/:][a-z0-9.]+)*[-:]\d[\w.]*(?:-[\w.]+)*\b'},
+  {what: "setting name", re: '["' + "'" + '`]([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)["' + "'" + '`]|\benv\.([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b|^\s*(?:export |ENV |- )?([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?=[=:]\S)'},
+  {what: "number", re: '(?<![\w.#-])\d[\d_]*\.\d+(?![\w.])|(?<![\w.#-])\d[\d_]{2,}(?![\w.])'}
+]
+
+# Concrete values in one line. A part of a longer value already found is not listed again.
+fn values_in(s)
+  example map(values_in("url = 'https://api.x.io/v2' # 8080"), v -> v.value) is ["https://api.x.io/v2", "8080"]
+  example map(values_in("timeout=3750, n=5, code=200"), v -> v.value) is ["3750"]
+  example map(values_in('os.environ["ACME_TOKEN"]'), v -> v.value) is ["ACME_TOKEN"]
+  example map(values_in("FROM node:22.1-slim"), v -> v.value) is ["node:22.1-slim"]
+  example map(values_in("export ACME_KEY=1"), v -> v.value) is ["ACME_KEY"]
+  example map(values_in("x = process.env.ACME_ID; y = env.get(LOCAL_NAME)"), v -> v.value) is ["ACME_ID"]
+  example map(values_in("MAX_DEPTH = compute(LOCAL_NAME) # a.py:12 [a-z0-9]"), v -> v.value) is []
+  var rest = s
+  let out = []
+  for shape in SHAPES
+    for m in find_all(shape.re, rest)
+      let named = join(m.groups, "")
+      let v = sub('[.,;:]+$', "", if named == "" then m.text else named)
+      if v not in ORDINARY
+        push(out, {value: v, what: shape.what})
+      end if
+    end for
+    rest = sub(shape.re, " ", rest)
+  end for
+  return out
+end values_in
+
+fn mentions(s, value)
+  example mentions("port 8080.", "8080") is true
+  example mentions("port 18080", "8080") is false
+  example mentions("2.8080", "8080") is false
+  return value in s and s matches '(?<![\w])(?<!\d\.)' + escape(value) + '(?!\w)(?!\.\d)'
+end mentions
+
+# verdict: sourced | echo | none | generated, with the place it was first seen
+fn origin_of(value, evs, inputs)
+  example origin_of("8080", [{what: "user", text: "use 8080"}], {}) is {verdict: "sourced", place: "the user's message"}
+  example origin_of("8080", [{what: "say", text: "8080"}], {}) is {verdict: "generated", place: ""}
+  example origin_of("8080", [{what: "call", id: "1", name: "Write", input: {content: "8080"}}, {what: "result", id: "1", text: "wrote 8080"}], {"1": {name: "Write", json: "8080"}}) is {verdict: "none", place: ""}
+  example origin_of("8080", [{what: "result", id: "1", text: "no match: 8080"}], {"1": {name: "Bash", json: "grep 8080"}}) is {verdict: "echo", place: "Bash: grep 8080"}
+  var echo = ""
+  for e in evs
+    if e.what == "call"
+      if value in written_text(e) and mentions(written_text(e), value)
+        return if echo == "" then {verdict: "none", place: ""} else {verdict: "echo", place: echo}
+      end if
+    elif e.what != "say" and value in e.text and mentions(e.text, value)
+      if e.what == "user"
+        return {verdict: "sourced", place: "the user's message"}
+      elif e.what == "context"
+        return {verdict: "sourced", place: "session context"}
+      end if
+      let from = inputs[e.id] ?? {name: "a tool", json: ""}
+      let place = "{from.name}: {clip(from.json, 70)}"
+      if value not in from.json
+        return {verdict: "sourced", place: place}
+      end if
+      echo = place
+    end if
+  end for
+  return if echo == "" then {verdict: "generated", place: ""} else {verdict: "echo", place: echo}
+end origin_of
+
+fn main() effect
+  let dir = root()
+  let argv = args()
+  var base = "HEAD"
+  for i, a in argv
+    if a == "--base"
+      base = argv[i + 1]
+    end if
+  end for
+  let evs = events()
+  let inputs = {}
+  for e in evs
+    if e.what == "call"
+      inputs[e.id] = {name: e.name, json: if e.name == "Bash" then command_of(e) else json_text(e.input)}
+    end if
+  end for
+  let found = {}
+  for file, rows in session_additions(base, dir)
+    if not is_generated(file) and ("--tests" in argv or not is_test(file))
+      for row in rows
+        for v in values_in(row.text)
+          if not has(found, v.value)
+            found[v.value] = {what: v.what, places: []}
+          end if
+          push(found[v.value].places, "{file}:{row.line}")
+        end for
+      end for
+    end if
+  end for
+  let groups = {none: [], echo: [], sourced: [], generated: [], repo: []}
+  let committed = has_head(dir)
+  for value, info in found
+    let where = join(slice(info.places, 0, 3), ", ") + (if len(info.places) > 3 then " and {len(info.places) - 3} more" else "")
+    let row = "  {clip(value, 80)}  ({info.what})  {where}"
+    if committed and (run(["git", "grep", "-qwF", "-e", value, base], dir)).code == 0
+      push(groups.repo, row)
+    else
+      let o = origin_of(value, evs, inputs)
+      push(groups[o.verdict], if o.place == "" then row else "{row}  <- {o.place}")
+    end if
+  end for
+  show "{len(found)} concrete value(s) added since {base}: {len(groups.sourced)} sourced, {len(groups.repo)} already in the repo, {len(groups.none)} with NO origin, {len(groups.echo)} only echoed, {len(groups.generated)} from commands or outside the session (listed with --all)"
+  if len(groups.none) > 0
+    show "\nNO ORIGIN - typed by Claude before anything in this session showed it:"
+    show groups.none upto 60
+  end if
+  if len(groups.echo) > 0
+    show "\nONLY ECHOED - seen only in output of a command that itself contained the value:"
+    show groups.echo upto 30
+  end if
+  if "--all" in argv
+    show "\nSOURCED:"
+    show groups.sourced
+    show "\nFROM COMMANDS OR OUTSIDE THE SESSION (never typed by Claude):"
+    show groups.generated
+  end if
+end main
+
+main()

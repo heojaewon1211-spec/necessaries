@@ -1,0 +1,256 @@
+# The session's own trail: what the user said, what tools returned, what Claude wrote.
+
+let WRITERS = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+
+fn block_text(content)
+  example block_text("a") is "a"
+  example block_text([{type: "text", text: "a"}, {type: "image"}, {type: "text", text: "b"}]) is "a\nb"
+  if kind(content) == "text"
+    return content
+  end if
+  if kind(content) != "list"
+    return ""
+  end if
+  return content |> filter(b -> kind(b) == "map") |> map(b -> text(b.text ?? "")) |> filter(t -> t != "") |> join("\n")
+end block_text
+
+fn is_human(row)
+  example is_human({origin: {kind: "human"}}) is true
+  example is_human({isMeta: true}) is false
+  example is_human({message: {content: "hi"}}) is true
+  example is_human({message: {content: "[Request interrupted by user]"}}) is false
+  example is_human({origin: {kind: "task"}}) is false
+  if (row.isMeta ?? false) == true
+    return false
+  end if
+  if has(row, "origin")
+    return (row.origin.kind ?? "") == "human"
+  end if
+  let said = block_text(row.message.content ?? "")
+  return not (said matches '^(\[Request interrupted|<command-|<local-command|<task-notification)')
+end is_human
+
+# One log row becomes zero or more events:
+#   user {text}  say {text}  call {id name input}  result {id text error}  context {text}
+fn row_events(row)
+  example row_events({type: "assistant", message: {content: [{type: "text", text: "hi"}]}}) is [{what: "say", text: "hi", at: ""}]
+  example row_events({type: "user", message: {content: [{type: "tool_result", tool_use_id: "1", content: "ok"}]}}) is [{what: "result", id: "1", text: "ok", error: false, at: ""}]
+  example row_events({type: "attachment", attachment: {type: "queued_command", origin: {kind: "human"}, prompt: "more"}}) is [{what: "user", text: "more", at: ""}]
+  example row_events({type: "user", isSidechain: true, message: {content: "x"}}) is []
+  let out = []
+  let at = row.timestamp ?? ""
+  if (row.isSidechain ?? false) == true
+    return out
+  end if
+  let type = row.type ?? ""
+  if type == "attachment"
+    let att = row.attachment ?? {}
+    if (att.type ?? "") == "queued_command" and (att.origin.kind ?? "") == "human"
+      push(out, {what: "user", text: block_text(att.prompt ?? ""), at: at})
+    elif has(row, "rendered") and kind(row.rendered) == "list"
+      for r in row.rendered
+        push(out, {what: "context", text: block_text(r.content ?? ""), at: at})
+      end for
+    end if
+    return out
+  end if
+  if type != "user" and type != "assistant"
+    return out
+  end if
+  let content = row.message.content ?? ""
+  let blocks = if kind(content) == "text" then [{type: "text", text: content}] else content
+  for b in blocks
+    let sort_of = b.type ?? ""
+    if sort_of == "tool_use"
+      push(out, {what: "call", id: b.id, name: b.name, input: b.input, at: at})
+    elif sort_of == "tool_result"
+      push(out, {what: "result", id: b.tool_use_id, text: block_text(b.content ?? ""), error: (b.is_error ?? false) == true, at: at})
+    elif sort_of == "text"
+      let speaker = if type == "assistant" then "say" else (if is_human(row) then "user" else "context")
+      push(out, {what: speaker, text: b.text, at: at})
+    end if
+  end for
+  return out
+end row_events
+
+fn config_dir() effect
+  return env("CLAUDE_CONFIG_DIR") ?? path_join(home(), ".claude")
+end config_dir
+
+fn state_dir(name) effect
+  return path_join(config_dir(), "ground-state/{sub('[^A-Za-z0-9_-]', "_", name)}")
+end state_dir
+
+fn session_id() effect
+  return env("CLAUDE_CODE_SESSION_ID") ?? env("GROUND_SESSION") ?? "none"
+end session_id
+
+fn trail_path() effect
+  let given = env("GROUND_TRAIL") ?? ""
+  if given != ""
+    return given
+  end if
+  let found = files(path_join(config_dir(), "projects/*/{session_id()}.jsonl"))
+  if len(found) == 0
+    show "ground: no transcript found for this session. Set GROUND_TRAIL to a transcript .jsonl file."
+    exit(1)
+  end if
+  # The same session id can exist under two projects: prefer this project's log, then the newest.
+  let project = sub('[^A-Za-z0-9]', "-", root())
+  let here = filter(found, f -> basename(dirname(f)) == project)
+  let ages = map(if len(here) > 0 then here else found, f -> {path: f, at: mtime(f)})
+  return (sort(ages, a -> a.at))[-1].path
+end trail_path
+
+fn events() effect
+  let out = []
+  for row in read_jsonl(trail_path())
+    if kind(row) == "map"
+      for e in row_events(row)
+        push(out, e)
+      end for
+    end if
+  end for
+  return out
+end events
+
+# Every call with its result attached: {n id name input text error at done}
+fn calls(evs)
+  example calls([{what: "call", id: "1", name: "Bash", input: {}, at: ""}]) is [{n: 0, id: "1", name: "Bash", input: {}, text: "", error: false, at: "", done: "", finished: false}]
+  let out = []
+  let by_id = {}
+  for n, e in evs
+    if e.what == "call"
+      let c = {n: n, id: e.id, name: e.name, input: e.input, text: "", error: false, at: e.at, done: "", finished: false}
+      by_id[e.id] = c
+      push(out, c)
+    elif e.what == "result" and has(by_id, e.id)
+      let c = by_id[e.id]
+      c.text = e.text
+      c.error = e.error
+      c.done = e.at
+      c.finished = true
+    end if
+  end for
+  return out
+end calls
+
+fn root() effect
+  let r = run(["git", "rev-parse", "--show-toplevel"]) ?? {code: 1, out: ""}
+  return if r.code == 0 then trim(r.out) else absolute(cwd())
+end root
+
+fn git(args_, dir) effect
+  let r = run(["git", "-c", "core.quotepath=off"] + args_, dir)
+  require r.code == 0, "git {args_[0]}: {trim(r.err)}"
+  return r.out
+end git
+
+fn has_head(dir) effect
+  return (run(["git", "rev-parse", "--verify", "-q", "HEAD"], dir)).code == 0
+end has_head
+
+fn untracked(dir) effect
+  return git(["ls-files", "--others", "--exclude-standard", "-z"], dir) |> split("\0") |> filter(p -> p != "")
+end untracked
+
+# {file: [{line, text}]} for the lines a unified diff adds.
+fn added_lines(diff)
+  example added_lines("+++ b/a.py\n@@ -1,0 +2,2 @@\n+x\n++y\n") is {"a.py": [{line: 2, text: "x"}, {line: 3, text: "+y"}]}
+  example added_lines("+++ /dev/null\n@@ -1 +0,0 @@\n-x\n") is {}
+  let out = {}
+  var file = ""
+  var at = 0
+  var in_hunk = 0
+  for row in split(diff, "\n")
+    if in_hunk > 0 and starts(row, "+")
+      push(out[file], {line: at, text: slice(row, 1)})
+      at = at + 1
+      in_hunk = in_hunk - 1
+    elif row matches '^\+\+\+ '
+      let name = trim(slice(row, 4))
+      file = if name == "/dev/null" then "" else sub('^b/', "", sub('^"(.*)"$', name, name))
+      in_hunk = 0
+    elif row matches '^@@ '
+      let h = find('\+(\d+)(?:,(\d+))?', row)
+      at = number(h.groups[0])
+      in_hunk = if h.groups[1] == "" then 1 else number(h.groups[1])
+      if file != "" and in_hunk > 0 and not has(out, file)
+        out[file] = []
+      end if
+      if file == ""
+        in_hunk = 0
+      end if
+    end if
+  end for
+  return out
+end added_lines
+
+# Lines added since `base`, including whole untracked files under 1 MB.
+fn session_additions(base, dir) effect
+  let out = if has_head(dir) then added_lines(git(["diff", "-U0", "--no-color", "--no-ext-diff", "--no-prefix", "--dst-prefix=b/", base], dir)) else {}
+  for path in untracked(dir)
+    let full = path_join(dir, path)
+    if is_file(full) and (size(full) ?? 0) < 1000000
+      let body = read(full) ?? ""
+      if "\0" not in body
+        let rows = lines(body)
+        out[path] = map(range(len(rows)), i -> {line: i + 1, text: rows[i]})
+      end if
+    end if
+  end for
+  return out
+end session_additions
+
+fn is_test(path)
+  example is_test("tests/test_a.py") is true
+  example is_test("src/a.test.ts") is true
+  example is_test("src/contest.py") is false
+  example is_test("pkg/a_test.go") is true
+  return path matches '(^|/)(tests?|__tests__|spec|specs|testdata|fixtures|e2e)/|(^|/)(test_[^/]*|conftest)\.py$|[._-](test|spec)s?\.[A-Za-z]+$|Tests?\.(java|kt|cs|swift)$'
+end is_test
+
+fn is_generated(path)
+  example is_generated("package-lock.json") is true
+  example is_generated("a/dist/x.min.js") is true
+  example is_generated("src/a.py") is false
+  return path matches '(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|uv\.lock|Cargo\.lock|go\.sum|Gemfile\.lock|composer\.lock)$|\.min\.(js|css)$|(^|/)(node_modules|dist|vendor|__pycache__)/|\.(svg|map|snap)$'
+end is_generated
+
+fn clip(s, n)
+  example clip("abcdef", 4) is "abc…"
+  example clip("a\n b", 9) is "a b"
+  let flat = trim(sub('\s+', " ", s))
+  return if len(flat) <= n then flat else slice(flat, 0, n - 1) + "…"
+end clip
+
+fn command_of(call_)
+  example command_of({name: "Bash", input: {command: "ls"}}) is "ls"
+  example command_of({name: "Read", input: {}}) is ""
+  return if call_.name == "Bash" then text(call_.input.command ?? "") else ""
+end command_of
+
+# The text a call puts into a file, or "" when it writes nothing.
+fn written_text(call_)
+  example written_text({name: "Write", input: {content: "x"}}) is "x"
+  example written_text({name: "Edit", input: {old_string: "a", new_string: "b"}}) is "b"
+  example written_text({name: "Bash", input: {command: "echo 8080 > port"}}) is "echo 8080 > port"
+  example written_text({name: "Bash", input: {command: "grep 8080 . 2>/dev/null"}}) is ""
+  let i = call_.input
+  if call_.name == "Bash"
+    let cmd = command_of(call_)
+    let bare = sub('\d?>&\d|&?\d?>+\s*/dev/null', "", cmd)
+    return if bare matches '>|\btee\b|\bsed\s+(-\S+\s+)*-i|\bpatch\b|write' then cmd else ""
+  end if
+  if call_.name in WRITERS
+    let many = i.edits ?? []
+    return ([text(i.content ?? ""), text(i.new_string ?? ""), text(i.new_source ?? "")] + map(many, e -> text(e.new_string ?? ""))) |> filter(t -> t != "") |> join("\n")
+  end if
+  return ""
+end written_text
+
+fn target_of(call_)
+  example target_of({name: "Edit", input: {file_path: "/a/b"}}) is "/a/b"
+  example target_of({name: "Bash", input: {}}) is ""
+  return if call_.name in WRITERS then text(call_.input.file_path ?? call_.input.notebook_path ?? "") else ""
+end target_of
