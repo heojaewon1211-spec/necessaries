@@ -4,9 +4,9 @@ use "trail.gnd"
 fn names_in(draft)
   example names_in("Ran `tests/a.py`, set MAX_RETRY and fooBar.") is ["tests/a.py", "MAX_RETRY", "fooBar"]
   example names_in("The JSON API is fine") is []
-  let ticked = map(find_all('`([^`\n]{2,60})`', draft), m -> m.groups[0])
-  let prose = sub('(?s)```.*?```|`[^`\n]*`', " ", draft)
-  let coined = map(find_all('\b(?:[a-z]+[A-Z]\w*|[A-Za-z]+_\w+|[A-Z][a-z]+[A-Z]\w+)\b|(?<![\w/])[\w.-]+/[\w./-]+\w', prose), m -> m.text)
+  let ticked = map(match_all(draft, '`([^`\n]{2,60})`'), m -> m.groups[0])
+  let prose = match_replace(draft, '(?s)```.*?```|`[^`\n]*`', " ")
+  let coined = map(match_all(prose, '\b(?:[a-z]+[A-Z]\w*|[A-Za-z]+_\w+|[A-Z][a-z]+[A-Z]\w+)\b|(?<![\w/])[\w.-]+/[\w./-]+\w'), m -> m.text)
   return unique(ticked + coined)
 end names_in
 

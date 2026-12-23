@@ -7,7 +7,7 @@ fn bare(row)
   example bare("a/b.py:12:  foo") is "foo"
   example bare("12-  foo") is "foo"
   example bare("  foo ") is "foo"
-  return trim(sub('^\s*(?:[^\s:]+[:-])?\d+(?:[\t→:|-]|\s*→)', "", row))
+  return trim(match_replace(row, '^\s*(?:[^\s:]+[:-])?\d+(?:[\t→:|-]|\s*→)', ""))
 end bare
 
 # Short lines such as "}" prove nothing by themselves, so they follow the line above them.

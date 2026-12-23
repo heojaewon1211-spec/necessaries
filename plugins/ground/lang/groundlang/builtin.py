@@ -1,19 +1,15 @@
 """Ground's built-in functions. PURE ones may be used anywhere; EFFECT ones only in `effect` functions."""
-import datetime
 import fnmatch
 import functools
-import glob as globlib
 import hashlib
-import importlib
 import json
 import os
 import posixpath
 import re
-import subprocess
 import sys
 import time
 
-from syntax import Problem
+from .syntax import Problem
 
 
 class Failure(Problem):
@@ -46,7 +42,10 @@ def text(v):
         return str(v)
     if callable(v):
         return "<function>"
-    return json.dumps(v, ensure_ascii=False, default=lambda x: "<function>")
+    try:
+        return json.dumps(v, ensure_ascii=False, default=lambda x: "<function>")
+    except (ValueError, RecursionError):
+        return f"<a {kind(v)} that contains itself>"
 
 
 @functools.lru_cache(maxsize=512)
@@ -57,12 +56,15 @@ def rx(pattern):
         raise bug(f"bad regular expression {pattern!r}: {e}", "write patterns as raw strings: '...'") from None
 
 
+KIND_OF = {"t": (str,), "n": (int, float), "l": (list,), "m": (dict,), "s": (str, list), "c": (str, list, dict)}
+KIND_WORD = {"t": "text", "n": "number", "l": "list", "m": "map", "f": "function", "s": "text or list", "c": "text, list or map"}
+
+
 def wants(name, spec, args):
-    """spec is one word per argument: t=text n=number l=list m=map f=function a=anything s=text or list."""
-    names = {"t": ("text",), "n": ("number",), "l": ("list",), "m": ("map",), "f": ("function",), "s": ("text", "list"), "c": ("text", "list", "map")}
+    """spec has one letter per argument; `a` accepts anything."""
     for i, (s, v) in enumerate(zip(spec, args), 1):
-        if s != "a" and kind(v) not in names[s]:
-            raise bug(f"{name}: argument {i} must be {' or '.join(names[s])}, got {kind(v)}")
+        if s != "a" and (kind(v) != "function" if s == "f" else v.__class__ not in KIND_OF[s]):
+            raise bug(f"{name}: argument {i} must be {KIND_WORD[s]}, got {kind(v)}")
 
 
 PURE, EFFECT = {}, {}
@@ -72,12 +74,29 @@ def define(table, spec, optional=0, name=None):
     def wrap(f):
         n = name or f.__name__.rstrip("_")
 
-        def g(*args):
-            wants(n, spec, args)
-            return f(*args)
+        # One- and two-argument built-ins get their own wrapper: they are the hot path.
+        ok = [KIND_OF.get(c) for c in spec]
+        if len(spec) == 1 and not optional and ok[0]:
+            one = ok[0]
+
+            def g(a):
+                if a.__class__ not in one:
+                    wants(n, spec, (a,))
+                return f(a)
+        elif len(spec) == 2 and not optional and ok[0] and ok[1]:
+            one, two = ok
+
+            def g(a, b):
+                if a.__class__ not in one or b.__class__ not in two:
+                    wants(n, spec, (a, b))
+                return f(a, b)
+        else:
+            def g(*args):
+                wants(n, spec, args)
+                return f(*args)
 
         g.arity = (len(spec) - optional, len(spec))
-        g.bname = n
+        g.bname, g.spec = n, spec
         table[n] = g
         return f
 
@@ -102,7 +121,7 @@ pure("c", name="len")(len)
 pure("a", name="text")(text)
 pure("a", name="kind")(kind)
 pure("t", name="lines")(lambda s: s.splitlines())
-pure("tt", name="split")(lambda s, d: s.split(d) if d else list(s))
+pure("tt", 1, name="split")(lambda s, d=None: s.split() if d is None else s.split(d) if d else list(s))
 pure("lt", name="join")(lambda xs, d: d.join(text(x) for x in xs))
 pure("t", name="trim")(str.strip)
 pure("t", name="lower")(str.lower)
@@ -112,7 +131,7 @@ pure("tt", name="starts")(str.startswith)
 pure("tt", name="ends")(str.endswith)
 pure("m", name="keys")(lambda m: list(m))
 pure("m", name="values")(lambda m: list(m.values()))
-pure("ma", name="has")(lambda m, k: k in m)
+pure("ma", name="has")(lambda m, k: kind(k) not in ("list", "map") and k in m)
 pure("l", name="sum")(sum)
 pure("l", name="reverse")(lambda xs: xs[::-1])
 pure("tn", name="repeat")(lambda s, n: s * int(n))
@@ -150,21 +169,28 @@ def number(s):
         raise Failure(f"number: {text(s)[:40]!r} is not a number") from None
 
 
-@pure("tt")
-def find_all(pattern, s):
-    return [{"text": m.group(0), "groups": [g if g is not None else "" for g in m.groups()], "at": m.start()} for m in rx(pattern).finditer(s)]
-
-
-@pure("tt")
-def find(pattern, s):
-    m = rx(pattern).search(s)
-    if not m:
-        raise Failure(f"find: {pattern!r} is not in the text")
+def found(m):
     return {"text": m.group(0), "groups": [g if g is not None else "" for g in m.groups()], "at": m.start()}
 
 
+pure("tt", name="find")(str.find)  # as in Python: the position, or -1
+
+
+@pure("tt")
+def match(s, pattern):
+    m = rx(pattern).search(s)
+    if not m:
+        raise Failure(f"match: {pattern!r} is not in the text")
+    return found(m)
+
+
+@pure("tt")
+def match_all(s, pattern):
+    return [found(m) for m in rx(pattern).finditer(s)]
+
+
 @pure("ttt")
-def sub(pattern, new, s):
+def match_replace(s, pattern, new):
     return rx(pattern).sub(lambda m: new, s)
 
 
@@ -188,11 +214,19 @@ def unique(xs):
 
 
 def extreme(name, f):
-    @pure("l", name=name)
-    def _(xs):
-        if not xs:
+    """`max(list)` or `max(a, b, ...)`, as in Python."""
+    def g(*args):
+        if len(args) == 1:
+            wants(name, "l", args)
+            args = args[0]
+        if not args:
             raise Failure(f"{name}: the list is empty")
-        return f(xs)
+        try:
+            return f(args)
+        except TypeError:
+            raise bug(f"{name}: the values are of different kinds and have no order", f"for the {name} by a key write `sort(xs, x -> x.name)[{0 if name == 'min' else -1}]`") from None
+    g.arity, g.bname, g.spec = (1, 255), name, "a" * 255
+    PURE[name] = g
 
 
 extreme("min", min)
@@ -209,6 +243,7 @@ def json_parse(s):
 
 @pure("t")
 def seconds(iso):
+    import datetime
     try:
         return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
     except ValueError:
@@ -254,6 +289,7 @@ def read_jsonl(path):
 def run(cmd, cwd=None):
     if not cmd or any(kind(c) != "text" for c in cmd):
         raise bug("run: the command must be a list of texts", 'write `run(["git", "status"])`')
+    import subprocess
     try:
         p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -292,7 +328,14 @@ def exit_(code):
 
 effect("t", name="exists")(os.path.exists)
 effect("t", name="is_file")(os.path.isfile)
-effect("t", name="files")(lambda pattern: sorted(globlib.glob(pattern, recursive=True)))
+
+
+@effect("t")
+def files(pattern):
+    import glob
+    return sorted(glob.glob(pattern, recursive=True))
+
+
 effect("", name="cwd")(os.getcwd)
 effect("", name="home")(lambda: os.path.expanduser("~"))
 effect("", name="now")(time.time)
@@ -313,6 +356,7 @@ def from_python(v, name):
 @effect("t")
 def python(name):
     """Any importable Python function or constant, by dotted name."""
+    import importlib
     parts = name.split(".")
     for cut in range(len(parts), 0, -1):
         try:
@@ -334,10 +378,54 @@ def python(name):
                 raise
             except Exception as e:
                 raise Failure(f"python: {name}: {type(e).__name__}: {e}") from None
-        call.bname = name
+        call.bname, call.arity = name, (0, 255)
         return call
     raise Failure(f"python: there is no {name}")
 
 
 ARGS = []
 effect("", name="args")(lambda: list(ARGS))
+
+
+@pure("la")
+def push(xs, v):
+    """The one built-in that changes its argument."""
+    xs.append(v)
+    return xs
+
+
+# What each built-in returns, where that is always the same kind.
+RESULT = {}
+for _kind, _names in {
+    "number": "len find sum abs round number seconds mtime size now",
+    "text": "text kind join trim lower upper replace repeat escape hash basename dirname path_join relative json_text match_replace read env cwd home absolute stdin",
+    "bool": "starts ends has any all glob_match exists is_file",
+    "list": "lines split keys values reverse map filter range match_all sort unique push read_jsonl files args",
+    "map": "match run",
+}.items():
+    for _name in _names.split():
+        RESULT[_name] = _kind
+
+
+def fits(v, spec):
+    """Does a value match a declared kind such as ("list", False, ("text", False, None))?"""
+    base, optional, item = spec
+    if v is None:
+        return optional or base == "any"
+    if base != "any" and kind(v) != base:
+        return False
+    return item is None or all(fits(x, item) for x in v)
+
+
+def kind_text(spec):
+    base, optional, item = spec
+    return (f"[{kind_text(item)}]" if item else base) + ("?" if optional else "")
+
+
+def check_kind(v, spec, what):
+    if not fits(v, spec):
+        got = kind(v)
+        if spec[2] and got == "list":
+            got = "a list holding " + ", ".join(sorted({kind(x) for x in v if not fits(x, spec[2])}))
+        raise bug(f"{what} must be {kind_text(spec)}, got {got}")
+    return v

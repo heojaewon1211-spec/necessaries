@@ -5,10 +5,60 @@ KEYWORDS = {
     "for", "in", "while", "upto", "return", "break", "continue", "show", "require", "use",
     "and", "or", "not", "matches", "guess", "because", "settle", "by", "try", "true", "false", "none",
 }
-OPS = ["|>", "->", "??", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%",
+OPS = ["|>", "->", "??", "?", "+=", "-=", "*=", "/=", "//", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%",
        "(", ")", "[", "]", "{", "}", ",", ":", "."]
 # A line ending in one of these continues on the next line.
-CONTINUES = {"|>", "->", "??", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%", ",", "and", "or", "not"}
+CONTINUES = {"|>", "->", "??", "+=", "-=", "*=", "/=", "//", "==", "!=", "<=", ">=", "<", ">", "=", "+", "-", "*", "/", "%", ",", "and", "or", "not"}
+KINDS = ("text", "number", "bool", "list", "map", "function", "any")
+KIND_WORDS = {"str": "text", "string": "text", "String": "text", "int": "number", "float": "number", "dict": "map", "object": "map", "boolean": "bool", "array": "list"}
+# Words from other languages, and how Ground says them.
+FOREIGN = {}
+for _ours, _theirs in {
+    "show x": "print println puts echo printf",
+    "fn name(...)": "def function func",
+    "none": "None null nil undefined",
+    "true": "True",
+    "false": "False",
+    "let": "const",
+    "elif": "elseif elsif case",
+    "if ... elif": "switch match",
+    'python("module.name")': "import from include",
+    'require condition, "message"': "raise throw assert",
+    "try x` or `x ?? default": "except catch rescue",
+    "a map: {name: value}": "class struct",
+    "while condition upto LIMIT": "loop do until",
+    "for x in list": "foreach forEach each",
+    "for i, x in list": "enumerate zip",
+    "for key, value in map": "items entries",
+    "text(x)": "str String toString",
+    "number(x)": "int float parseInt parseFloat Number",
+    "kind(x)": "type typeof isinstance",
+    "unique(list)": "set Set",
+    "push(list, x)": "append add",
+    "trim(s)": "strip",
+    "len(x)": "length",
+    "x in list": "contains includes",
+    "starts(s, prefix)": "startswith startsWith",
+    "ends(s, suffix)": "endswith endsWith",
+    "sort(list, x -> key)": "sorted",
+    "reverse(list)": "reversed",
+    "lines(s)": "splitlines",
+    "upper(s)": "toUpperCase",
+    "lower(s)": "toLowerCase",
+    "find(s, part)": "indexOf",
+    "match(s, 'regex')": "search",
+    "match_all(s, 'regex')": "find_all findall finditer matchAll",
+    "match_replace(s, 'regex', new)": "sub gsub",
+    "s[from:to]": "substring substr",
+    "map.key ?? default": "get",
+    "read(path)` or `write(path, text)": "open",
+    "stdin()": "input",
+    'run(["program", "arg"])': "exec system subprocess",
+    "json_parse(s)": "loads parse",
+    "json_text(x)": "dumps stringify",
+}.items():
+    for _word in _theirs.split():
+        FOREIGN[_word] = _ours
 ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "{": "{", "}": "}"}
 
 
@@ -21,7 +71,8 @@ class Problem(Exception):
         self.values = None
 
 
-def tokenize(src, first_line=1):
+def tokenize(src, first_line=1, inside=None):
+    """`inside`, when given, collects the lines that begin inside a multi-line string."""
     toks, i, line, depth, n = [], 0, first_line, 0, len(src)
 
     def bad(msg, fix=None):
@@ -61,6 +112,9 @@ def tokenize(src, first_line=1):
                         bad(f"unknown escape \\{e}", "for regular expressions use a raw string: '...'")
                     buf.append(ESCAPES[e])
                     i += 2
+                elif c == "{" and src[i + 1:i + 2] in ('"', "\\"):  # "{" and "{\"a\": 1}": a plain brace
+                    buf.append(c)
+                    i += 1
                 elif c == "{":
                     j, d, quote = i + 1, 1, None
                     while j < n and d:
@@ -81,6 +135,10 @@ def tokenize(src, first_line=1):
                         j += 1
                     if d:
                         bad('"{" in a string starts an expression that is never closed', 'write "\\{" for a literal brace')
+                    if not src[i + 1:j - 1].strip():  # "{}" is just text
+                        buf.append(src[i:j])
+                        i = j
+                        continue
                     if buf:
                         parts.append("".join(buf))
                         buf = []
@@ -89,6 +147,8 @@ def tokenize(src, first_line=1):
                 else:
                     if c == "\n":
                         line += 1
+                        if inside is not None:
+                            inside.add(line)
                     buf.append(c)
                     i += 1
             if buf or not parts:
@@ -133,9 +193,20 @@ def CONTINUES_TOK(tok):
     return CONTINUES if tok[0] in ("op", "kw") else ()
 
 
+def called(e):
+    """The names an expression calls, outermost first."""
+    if isinstance(e, tuple) and e and e[0] == "call" and e[2][0] in ("name", "field"):
+        yield e[2][-1]
+    if isinstance(e, (tuple, list)):
+        for x in e:
+            yield from called(x)
+
+
 class Parser:
     def __init__(self, toks):
         self.t, self.p = toks, 0
+        self.examples = None  # a list while inside a function
+        self.loose = []       # examples written outside a function
 
     # -- helpers
     def at(self, *vals):
@@ -177,14 +248,25 @@ class Parser:
             return
         if self.t[self.p][0] != "nl":
             fix = None
-            if self.at("="):
+            before = self.t[self.p - 1]
+            if before[0] == "name" and before[1] in FOREIGN:
+                fix = f"Ground has no `{before[1]}`; write `{FOREIGN[before[1]]}`"
+            elif self.at("if"):
+                fix = "write `if c then a else b`, not `a if c else b`"
+            elif self.at("="):
                 fix = "to compare use `==`; to define a new name use `let` or `var`"
             elif self.at("then"):
-                fix = "an `if` statement has no `then`: put the body on the next lines and close with `end if`"
+                fix = "to give back the value write `return if c then a else b`; the body of an `if` block starts on the next line and closes with `end if`"
             elif self.at(":", "{"):
-                fix = "blocks have no `:` or `{`; the body starts on the next line and closes with `end ...`"
+                fix = "the body of a block starts on the next line and closes with `end ...`"
             raise Problem("syntax", f"expected end of line, found {self.found()}", self.line(), fix)
         self.p += 1
+
+    def opened(self, *extra):
+        """The end of a line that opens a block. A closing `:` or `then` says nothing new, so it is allowed."""
+        if self.at(":", *extra) and self.t[self.p + 1][0] == "nl":
+            self.p += 1
+        self.eol()
 
     def skip_nl(self):
         while self.t[self.p][0] == "nl":
@@ -197,8 +279,16 @@ class Parser:
         while self.t[self.p][0] != "eof":
             if self.at("end"):
                 raise Problem("syntax", "`end` without an open block", self.line())
-            body.append(self.stmt(top=True))
+            s = self.stmt(top=True)
+            if s[0] != "skip":
+                body.append(s)
             self.skip_nl()
+        fns = {s[2]: s for s in body if s[0] == "fn"}
+        for ex in self.loose:  # an example outside a function belongs to the function it calls
+            owner = next((n for n in called(ex[1]) if n in fns), None)
+            if not owner:
+                raise Problem("syntax", "this `example` calls no function of this file", ex[0], "put it inside the function it is about, as the first line")
+            fns[owner][5].append(ex)
         return body
 
     def block(self, opened, label, stops=("end",)):
@@ -207,7 +297,9 @@ class Parser:
         while not self.at(*stops):
             if self.t[self.p][0] == "eof":
                 raise Problem("syntax", f"`{label}` opened on line {opened} is never closed", opened, f"add `end {label}`")
-            body.append(self.stmt())
+            s = self.stmt()
+            if s[0] != "skip":
+                body.append(s)
             self.skip_nl()
         return body
 
@@ -228,27 +320,23 @@ class Parser:
             self.need("(", "after the function name")
             params = []
             while not self.at(")"):
-                params.append(self.name("for a parameter"))
+                pname = self.name("for a parameter")
+                pkind = self.kind() if self.take(":") else None
+                default = self.expr() if self.take("=") else None
+                if params and params[-1][2] and not default:
+                    raise Problem("syntax", f"`{pname}` has no default but comes after one that has", line, "put parameters with defaults last")
+                params.append((pname, pkind, default))
                 if not self.take(","):
                     break
             self.need(")", "after the parameters")
+            gives = self.kind() if self.take("->") else None
             effect = bool(self.take("effect"))
-            self.eol()
-            examples = []
-            self.skip_nl()
-            while self.at("example"):
-                eline = self.next()[2]
-                call = self.expr()
-                if self.take("fails"):
-                    examples.append((eline, call, None))
-                else:
-                    self.need("is", "in an example", "write `example f(1) is 2` or `example f(1) fails`")
-                    examples.append((eline, call, self.expr()))
-                self.eol()
-                self.skip_nl()
+            self.opened()
+            self.examples = []
             body = self.block(line, name)
+            examples, self.examples = self.examples, None
             self.close(name, line)
-            return ("fn", line, name, params, effect, examples, body)
+            return ("fn", line, name, params, effect, examples, body, gives)
         if self.at("let", "var"):
             kind = self.next()[1]
             name = self.name(f"after `{kind}`")
@@ -259,18 +347,18 @@ class Parser:
         if self.take("if"):
             arms, other = [], []
             cond = self.expr()
-            self.eol()
+            self.opened("then")
             body = self.block(line, "if", ("end", "elif", "else"))
             arms.append((cond, body))
             while self.at("elif"):
                 self.next()
                 cond = self.expr()
-                self.eol()
+                self.opened("then")
                 arms.append((cond, self.block(line, "if", ("end", "elif", "else"))))
             if self.take("else"):
                 if self.at("if"):
                     raise Problem("syntax", "`else if` is not a keyword", self.line(), "write `elif`")
-                self.eol()
+                self.opened()
                 other = self.block(line, "if")
             self.close("if", line)
             return ("if", line, arms, other)
@@ -280,7 +368,7 @@ class Parser:
                 names.append(self.name("after `,`"))
             self.need("in", "in a `for`")
             seq = self.expr()
-            self.eol()
+            self.opened()
             body = self.block(line, "for")
             self.close("for", line)
             return ("for", line, names, seq, body)
@@ -288,7 +376,7 @@ class Parser:
             cond = self.expr()
             self.need("upto", "after a `while` condition", "every `while` states its limit: `while cond upto 1000`")
             limit = self.expr()
-            self.eol()
+            self.opened()
             body = self.block(line, "while")
             self.close("while", line)
             return ("while", line, cond, limit, body)
@@ -319,9 +407,25 @@ class Parser:
                 raise Problem("syntax", "`use` needs a plain string", line, 'write `use "lib.gnd"`')
             self.eol()
             return ("use", line, v if k == "raw" else v[0])
-        if self.at("example"):
-            raise Problem("syntax", "`example` must come first in a function, before its body", line)
+        if self.take("example"):
+            if self.examples is None and not top:
+                raise Problem("syntax", "`example` belongs inside a function", line)
+            call = self.expr()
+            want = None
+            if not self.take("fails"):
+                self.need("is", "in an example", "write `example f(1) is 2` or `example f(1) fails`")
+                want = self.expr()
+            self.eol()
+            (self.loose if self.examples is None else self.examples).append((line, call, want))
+            return ("skip", line)
         e = self.expr()
+        if self.at("+=", "-=", "*=", "/="):
+            op = self.next()[1][0]
+            if e[0] not in ("name", "index", "field"):
+                raise Problem("syntax", "cannot assign to this expression", line)
+            value = ("bin", line, op, e, self.expr())
+            self.eol()
+            return ("set", line, e, value)
         if self.at("="):
             self.next()
             if e[0] not in ("name", "index", "field"):
@@ -331,6 +435,18 @@ class Parser:
             return ("set", line, e, value)
         self.eol()
         return ("expr", line, e)
+
+    def kind(self):
+        """`text`, `number?`, `[text]` ... as (base, may be none, kind of the items)"""
+        if self.take("["):
+            item = self.kind()
+            self.need("]", "to close the kind of a list")
+            return ("list", bool(self.take("?")), item)
+        k, v, line = self.next()
+        if v not in KINDS:
+            self.p -= 1
+            raise Problem("syntax", f"expected a kind, found {self.found()}", line, f"write `{KIND_WORDS[v]}`" if v in KIND_WORDS else "the kinds are " + ", ".join(KINDS) + ", also [text] for a list of texts and text? for text or none")
+        return (v, bool(self.take("?")), None)
 
     # -- expressions, loosest first
     def expr(self):
@@ -392,7 +508,7 @@ class Parser:
             return ("fallback", line, left, self.fallback())
         return left
 
-    LEVELS = [("or",), ("and",), None, ("==", "!=", "<", "<=", ">", ">=", "in", "matches"), ("+", "-"), ("*", "/", "%")]
+    LEVELS = [("or",), ("and",), None, ("==", "!=", "<", "<=", ">", ">=", "in", "matches"), ("+", "-"), ("*", "/", "//", "%")]
 
     def binary(self, level):
         if level == 2:
@@ -435,12 +551,15 @@ class Parser:
         while True:
             line = self.line()
             if self.take("("):
-                args = self.items(")", self.expr)
+                args = self.items(")", self.argument)
                 e = ("call", line, e, args)
             elif self.take("["):
-                i = self.expr()
-                self.need("]", "after an index", "for a range use `slice(x, from, to)`")
-                e = ("index", line, e, i)
+                start = ("lit", line, 0) if self.at(":") else self.expr()
+                if self.take(":"):
+                    e = ("call", line, ("name", line, "slice"), [e, start] + ([] if self.at("]") else [self.expr()]))
+                else:
+                    e = ("index", line, e, start)
+                self.need("]", "after an index")
             elif self.take("."):
                 k, v, _ = self.next()
                 if k not in ("name", "kw"):
@@ -448,6 +567,13 @@ class Parser:
                 e = ("field", line, e, v)
             else:
                 return e
+
+    def argument(self):
+        if self.t[self.p][0] == "name" and self.t[self.p + 1][:2] == ("op", ":"):
+            _, name, line = self.next()
+            self.next()
+            return ("named", line, name, self.expr())
+        return self.expr()
 
     def items(self, closer, one):
         out = []
@@ -481,8 +607,6 @@ class Parser:
                 out.append(part)
             else:
                 sub = Parser(part)
-                if part[0][0] == "eof":
-                    raise Problem("syntax", '"{}" in a string is empty', line, 'write "\\{\\}" for literal braces')
                 out.append(sub.expr())
                 sub.skip_nl()
                 if sub.t[sub.p][0] != "eof":
@@ -508,6 +632,8 @@ class Parser:
         if k == "op" and v == "{":
             return ("map", line, self.items("}", self.pair))
         self.p -= 1
+        if v == "*" and self.t[self.p - 1][:2] == ("op", "*"):
+            raise Problem("syntax", "there is no `**`", line, 'write `x * x`, or `python("math.pow")(x, n)`')
         fix = "`if`, `guess` and `settle` inside a larger expression need parentheses" if v in ("if", "guess", "settle") else None
         raise Problem("syntax", f"expected a value, found {self.found()}", line, fix)
 

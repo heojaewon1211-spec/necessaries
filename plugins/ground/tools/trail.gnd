@@ -78,7 +78,7 @@ fn config_dir() effect
 end config_dir
 
 fn state_dir(name) effect
-  return path_join(config_dir(), "ground-state/{sub('[^A-Za-z0-9_-]', "_", name)}")
+  return path_join(config_dir(), "ground-state/{match_replace(name, '[^A-Za-z0-9_-]', "_")}")
 end state_dir
 
 fn session_id() effect
@@ -96,7 +96,7 @@ fn trail_path() effect
     exit(1)
   end if
   # The same session id can exist under two projects: prefer this project's log, then the newest.
-  let project = sub('[^A-Za-z0-9]', "-", root())
+  let project = match_replace(root(), '[^A-Za-z0-9]', "-")
   let here = filter(found, f -> basename(dirname(f)) == project)
   let ages = map(if len(here) > 0 then here else found, f -> {path: f, at: mtime(f)})
   return (sort(ages, a -> a.at))[-1].path
@@ -169,10 +169,10 @@ fn added_lines(diff)
       in_hunk = in_hunk - 1
     elif row matches '^\+\+\+ '
       let name = trim(slice(row, 4))
-      file = if name == "/dev/null" then "" else sub('^b/', "", sub('^"(.*)"$', name, name))
+      file = if name == "/dev/null" then "" else match_replace(match_replace(name, '^"(.*)"$', name), '^b/', "")
       in_hunk = 0
     elif row matches '^@@ '
-      let h = find('\+(\d+)(?:,(\d+))?', row)
+      let h = match(row, '\+(\d+)(?:,(\d+))?')
       at = number(h.groups[0])
       in_hunk = if h.groups[1] == "" then 1 else number(h.groups[1])
       if file != "" and in_hunk > 0 and not has(out, file)
@@ -220,7 +220,7 @@ end is_generated
 fn clip(s, n)
   example clip("abcdef", 4) is "abc…"
   example clip("a\n b", 9) is "a b"
-  let flat = trim(sub('\s+', " ", s))
+  let flat = trim(match_replace(s, '\s+', " "))
   return if len(flat) <= n then flat else slice(flat, 0, n - 1) + "…"
 end clip
 
@@ -239,7 +239,7 @@ fn written_text(call_)
   let i = call_.input
   if call_.name == "Bash"
     let cmd = command_of(call_)
-    let bare = sub('\d?>&\d|&?\d?>+\s*/dev/null', "", cmd)
+    let bare = match_replace(cmd, '\d?>&\d|&?\d?>+\s*/dev/null', "")
     return if bare matches '>|\btee\b|\bsed\s+(-\S+\s+)*-i|\bpatch\b|write' then cmd else ""
   end if
   if call_.name in WRITERS

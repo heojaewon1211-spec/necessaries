@@ -30,7 +30,7 @@ Python 3.9 이상과 git이 필요합니다. 외부 패키지와 네트워크는
 
 ## Ground 언어
 
-위 도구는 모두 Ground로 작성했습니다. 명령어 목록은 [언어 README](plugins/ground/lang/README.md)에 있습니다.
+위 도구는 모두 Ground로 작성했습니다. 문법과 명령어는 [ground 저장소](https://github.com/heojaewon1211-spec/ground)에 있습니다.
 
 ## 효과: 아직 증명되지 않음
 

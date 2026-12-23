@@ -1,0 +1,467 @@
+"""Loading files, and finding every static problem before anything runs."""
+import os
+import re
+
+from . import builtin as B
+from .syntax import FOREIGN, Problem, parse
+
+
+def near(name, options):
+    import difflib
+    if name in FOREIGN:
+        return f"Ground has no `{name}`; write `{FOREIGN[name]}`"
+    m = difflib.get_close_matches(name, [str(o) for o in options], 1, 0.6)
+    return f"did you mean `{m[0]}`?" if m else None
+
+
+class Unit:
+    """One source file and the functions it can see."""
+
+    def __init__(self, path, loading=(), src=None):
+        self.path = path
+        try:
+            if src is None:
+                with open(path, encoding="utf-8") as f:
+                    src = f.read()
+        except OSError as e:
+            raise Problem("file", f"cannot read {path}: {e.strerror}") from None
+        except UnicodeDecodeError:
+            raise Problem("file", f"{path} is not UTF-8 text") from None
+        self.src = src
+        self.lines = self.src.splitlines()
+        try:
+            self.body = separate(parse(self.src))
+        except Problem as p:
+            p.file = p.file or self
+            raise
+        self.fns, self.own, self.libs = {}, [], []
+        self.shared = {}  # constants from used files: name -> the unit that holds the value
+        self.problems = []
+        self.globals = {}
+        for s in self.body:
+            if s[0] == "use":
+                target = os.path.join(os.path.dirname(os.path.abspath(path)), s[2])
+                if target in loading:
+                    raise Problem("use", f"`{s[2]}` uses this file in a circle", s[1], None, self)
+                if not os.path.isfile(target):
+                    raise Problem("use", f"`{s[2]}` does not exist next to this file", s[1], None, self)
+                lib = load(target, loading + (os.path.abspath(path),))
+                self.libs.append(lib)
+                for n, f in lib.fns.items():
+                    if self.fns.get(n, f) is not f:
+                        self.note(s[1], "duplicate", f"`{n}` comes from two different files")
+                    self.fns[n] = f
+                self.shared.update(lib.shared)
+                self.shared.update({t[2]: lib for t in lib.body if t[0] == "let" and not t[4]})
+            elif s[0] == "fn":
+                if s[2] in self.fns or s[2] in B.PURE or s[2] in B.EFFECT:
+                    self.note(s[1], "duplicate", f"`{s[2]}` is already defined" + (" as a built-in" if s[2] not in self.fns else ""), "rename it")
+                f = Function(s, self)
+                self.fns[s[2]] = f
+                self.own.append(f)
+        Checker(self).run()
+
+    def note(self, line, code, message, fix=None):
+        self.problems.append(Problem(code, message.replace(OWN, ""), line, fix and fix.replace(OWN, ""), self))
+
+
+UNITS = {}
+
+
+def problems():
+    return [p for u in UNITS.values() for p in u.problems]
+
+
+def load(path, loading=()):
+    path = os.path.abspath(path)
+    if path not in UNITS:
+        UNITS[path] = Unit(path, loading)
+    return UNITS[path]
+
+
+class Function:
+    def __init__(self, node, unit):
+        _, self.line, self.name, self.specs, self.effect, self.examples, self.body, self.gives = node
+        self.params = [p[0] for p in self.specs]
+        self.unit, self.code = unit, None
+        self.arity = (sum(p[2] is None for p in self.specs), len(self.specs))
+
+
+def function(name, unit):
+    return unit.fns.get(name) or B.PURE.get(name) or B.EFFECT.get(name)
+
+
+def target(e, unit):
+    """(function name or None, arguments) of a call. `x.f(a)` means `f(x, a)` whenever f is a function."""
+    callee, args = e[2], e[3]
+    if callee[0] == "field" and function(callee[3], unit):
+        return callee[3], [callee[2]] + args
+    if callee[0] == "name" and function(callee[2], unit):
+        return callee[2], args
+    return None, args
+
+
+def arrange(f, args):
+    """Put arguments in the order of the parameters; None marks one left to its default.
+    Raises ValueError with (message, fix) when they do not fit."""
+    if not isinstance(f, Function):
+        for a in args:
+            if a[0] == "named":
+                raise ValueError(f"`{f.bname}` is built in and takes no named arguments", "pass the values in order")
+        lo, hi = f.arity
+        if not lo <= len(args) <= hi:
+            raise ValueError(f"`{f.bname}` takes {lo if lo == hi else f'{lo} to {hi}'} argument(s), got {len(args)}", None)
+        return args
+    out, plain = [None] * len(f.params), [p.rstrip(OWN) for p in f.params]
+    for i, a in enumerate(args):
+        if a[0] == "named":
+            if a[2] not in plain:
+                raise ValueError(f"`{f.name}` has no parameter `{a[2]}`", near(a[2], plain) or f"its parameters are: {', '.join(plain)}")
+            i, a = plain.index(a[2]), a[3]
+            if out[i] is not None:
+                raise ValueError(f"`{f.params[i]}` is given twice", None)
+        elif i >= len(out):
+            raise ValueError(f"`{f.name}` takes {len(out)} argument(s), got {len(args)}", None)
+        elif i and args[i - 1][0] == "named":
+            raise ValueError("a plain argument cannot follow a named one", None)
+        out[i] = a
+    missing = [p for p, a, (_, _, default) in zip(f.params, out, f.specs) if a is None and default is None]
+    if missing:
+        raise ValueError(f"`{f.name}` needs {', '.join(f'`{m}`' for m in missing)}", f"it is defined as `{f.name}({', '.join(f.params)})`")
+    return out
+
+
+def infer(e, names, unit):
+    """The kind an expression always has, or None when that depends on the run. `names` maps names to kinds."""
+    k = e[0]
+    if k == "lit":
+        return B.kind(e[2])
+    if k == "name":
+        return names.get(e[2]) if not function(e[2], unit) else "function"
+    if k in ("text", "list", "map"):
+        return k
+    if k == "try":
+        return "map"
+    if k == "lambda":
+        return "function"
+    if k in ("logic", "not"):
+        return "bool"
+    if k == "bin":
+        if e[2] in ("==", "!=", "<", "<=", ">", ">=", "in", "matches"):
+            return "bool"
+        if e[2] != "+":
+            return "number"
+        a, b = infer(e[3], names, unit), infer(e[4], names, unit)
+        return a or b  # `+` joins two of the same kind or stops the program
+    if k in ("ifx", "fallback"):
+        a, b = infer(e[-2], names, unit), infer(e[-1], names, unit)
+        return a if a == b else None
+    if k in ("guess", "settle"):
+        return infer(e[2], names, unit)
+    if k == "call":
+        name, _ = target(e, unit)
+        f = name and function(name, unit)
+        if isinstance(f, Function):
+            return f.gives[0] if f.gives and not f.gives[1] and f.gives[0] != "any" else None
+        return B.RESULT.get(name)
+    return None
+
+
+TRUTH = {"list": "write `len(x) > 0`", "text": 'write `x != ""`', "map": "write `len(x) > 0`", "none": "write `x != none`", "number": "write `x != 0`"}
+
+
+REGEX = re.compile(r"\\[dDwWsSbB]|\.[*+]|\[\^?\w-\w")  # what only a regular expression would contain
+OWN = "\u00b7"  # added to a variable that has the name of a built-in; it cannot be typed, so it never clashes
+
+
+def declared(node, out):
+    """Every name that let, var, for or a lambda introduces below this node."""
+    if isinstance(node, tuple) and node:
+        if node[0] == "let" and len(node) == 5:
+            out.add(node[2])
+        elif node[0] in ("for", "lambda") and isinstance(node[2], list):
+            out.update(n for n in node[2] if isinstance(n, str))
+    if isinstance(node, (tuple, list)):
+        for x in node:
+            declared(x, out)
+    return out
+
+
+def apart(node, mine):
+    """Let variables share a name with a built-in: `lines(x)` is the built-in, `lines` alone is the variable."""
+    if isinstance(node, list):
+        return [apart(x, mine) if not isinstance(x, str) else x + OWN if x in mine else x for x in node]
+    if not isinstance(node, tuple) or not node:
+        return node
+    k = node[0]
+    if k == "lit":
+        return node
+    if k == "name" and len(node) == 3:
+        return (k, node[1], node[2] + OWN) if node[2] in mine else node
+    if k == "call" and node[2][0] == "name":
+        return (k, node[1], node[2], apart(node[3], mine))
+    if k == "text":
+        return (k, node[1], [x if isinstance(x, str) else apart(x, mine) for x in node[2]])
+    if k == "let" and node[2] in mine:
+        return (k, node[1], node[2] + OWN, apart(node[3], mine), node[4])
+    return tuple(apart(x, mine) for x in node)
+
+
+def separate(body):
+    """Apply `apart` to a file: names of its top level hold everywhere, names of a function only inside it."""
+    names = set(B.PURE) | set(B.EFFECT)
+    top = declared([s for s in body if s[0] != "fn"], set()) & names
+    out = []
+    for s in body:
+        if s[0] != "fn":
+            out.append(apart(s, top) if top else s)
+            continue
+        params = {p[0] for p in s[3]} & names
+        mine = top | params | (declared(s[6], set()) & names)
+        if mine:
+            specs = [(p + OWN if p in params else p, k, d and apart(d, mine)) for p, k, d in s[3]]
+            s = s[:3] + (specs, s[4], [(n, apart(a, top), b and apart(b, top)) for n, a, b in s[5]], apart(s[6], mine), s[7])
+        out.append(s)
+    return out
+
+
+class Checker:
+    def __init__(self, unit):
+        self.kinds = {}  # what is known about `let` names and parameters with a declared kind
+        self.u, self.scopes, self.fn, self.loops = unit, [dict.fromkeys(unit.shared, False)], None, 0
+
+    def run(self):
+        for s in self.u.body:
+            if s[0] != "fn":
+                self.stmt(s)
+        self.run_functions()
+
+    def run_functions(self):
+        for f in self.u.own:
+            self.fn, self.loops = f, 0
+            if not f.effect and not f.examples:
+                self.u.note(f.line, "no-example", f"`{f.name}` has no example", f"add `example {f.name}(...) is ...` as its first line, or mark it `effect` if it touches files, commands or output")
+            self.scopes, self.kinds = [self.scopes[0], {}], {}
+            for p, spec, default in f.specs:
+                if default:
+                    self.expr(default)
+                    got = infer(default, self.kinds, self.u)
+                    if spec and got and got != spec[0] and spec[0] != "any" and not (got == "none" and spec[1]):
+                        self.u.note(f.line, "kind", f"the default of `{p}` is {got}, not {B.kind_text(spec)}")
+                self.declare(p, False, f.line, spec[0] if spec and not spec[1] and spec[0] != "any" else None)
+            for line, call, want in f.examples:
+                if f.effect:
+                    self.u.note(line, "example", f"`{f.name}` is an `effect` function, and examples are only for pure ones", "move the logic to a pure function and give that one the example")
+                saved, self.scopes = self.scopes, self.scopes[:1]
+                self.expr(call)
+                if want:
+                    self.expr(want)
+                self.scopes = saved
+            self.block(f.body)
+            self.scopes = self.scopes[:1]
+        self.fn = None
+
+    def declare(self, name, mutable, line, known=None):
+        self.kinds[name] = None if mutable else known
+        # A function may reuse a top-level name, and a lambda any name: which one is meant is plain to see.
+        if any(name in s for s in self.scopes[1 if self.fn else 0:]):
+            self.u.note(line, "shadow", f"`{name}` is already defined here", f"to change it declare it with `var` and write `{name} = ...`; otherwise pick a new name")
+        elif name in self.u.fns or name in B.PURE or name in B.EFFECT:
+            self.u.note(line, "shadow", f"`{name}` is a function", "pick another name")
+        self.scopes[-1][name] = mutable
+
+    def block(self, body):
+        self.scopes.append({})
+        for i, s in enumerate(body):
+            self.last = self.fn and i + 1 == len(body)
+            self.stmt(s)
+            if s[0] in ("return", "break", "continue") and i + 1 < len(body):
+                self.u.note(body[i + 1][1], "unreachable", f"this line can never run: line {s[1]} already leaves the block")
+        self.scopes.pop()
+
+    def needs_effect(self, what, line):
+        if self.fn and not self.fn.effect:
+            self.u.note(line, "effect", f"{what} is an effect, but `{self.fn.name}` is pure", f"write `fn {self.fn.name}(...) effect`, or pass the data in as a parameter")
+
+    def stmt(self, s):
+        k, line = s[0], s[1]
+        if k == "let":
+            self.expr(s[3])
+            self.declare(s[2], s[4], line, infer(s[3], self.kinds, self.u))
+        elif k == "set":
+            self.expr(s[3])
+            if s[2][0] == "name":
+                name = s[2][2]
+                scope = next((c for c in reversed(self.scopes) if name in c), None)
+                if scope is None:
+                    self.u.note(line, "undefined", f"`{name}` is not defined", near(name, self.visible()) or f"write `var {name} = ...` first")
+                elif not scope[name]:
+                    self.u.note(line, "constant", f"`{name}` cannot change: it was made with `let`, `for` or as a parameter", f"declare it with `var {name} = ...`")
+                elif self.fn and scope is self.scopes[0]:
+                    self.u.note(line, "global", f"a function cannot change the top-level `{name}`", "return the new value instead")
+            else:
+                self.expr(s[2])
+        elif k == "if":
+            for cond, body in s[2]:
+                self.condition(cond, "an `if` condition")
+                self.block(body)
+            self.block(s[3])
+        elif k in ("for", "while"):
+            self.scopes.append({})
+            if k == "for":
+                self.expr(s[3])
+                for n in s[2]:
+                    self.declare(n, False, line)
+            else:
+                self.condition(s[2], "a `while` condition")
+                self.expr(s[3])
+            self.loops += 1
+            self.block(s[4])
+            self.loops -= 1
+            self.scopes.pop()
+        elif k == "return":
+            if not self.fn:
+                self.u.note(line, "return", "`return` outside a function", "use `exit(0)`")
+            self.expr(s[2])
+        elif k in ("break", "continue"):
+            if not self.loops:
+                self.u.note(line, k, f"`{k}` outside a loop")
+        elif k == "show":
+            self.needs_effect("`show`", line)
+            self.expr(s[2])
+            if s[3]:
+                self.expr(s[3])
+        elif k == "require":
+            self.condition(s[2], "a `require` condition")
+            self.expr(s[3])
+        elif k == "expr":
+            e = s[2]
+            if e[0] != "call":
+                self.u.note(line, "unused", "this value is computed and thrown away", "to give it back write `return ...`" if getattr(self, "last", False) else "assign it, `show` it, or delete the line")
+            else:
+                name, _ = target(e, self.u)
+                if name in B.PURE and name != "push":
+                    self.u.note(line, "unused", f"`{name}` returns a new value and changes nothing", f"use the result: `let x = {name}(...)`")
+            self.expr(e)
+
+    def condition(self, e, what):
+        self.expr(e)
+        got = infer(e, self.kinds, self.u)
+        if got not in (None, "bool"):
+            self.u.note(e[1], "kind", f"{what} must be true or false, got {got}", TRUTH.get(got))
+
+    def pattern(self, e):
+        if e[0] == "lit" and isinstance(e[2], str):
+            try:
+                B.rx(e[2])
+            except Problem as p:
+                self.u.note(e[1], "pattern", p.message, p.fix)
+
+    def visible(self):
+        return [n for s in self.scopes for n in s] + list(self.u.fns) + list(B.PURE) + list(B.EFFECT)
+
+    def expr(self, e):
+        k, line = e[0], e[1]
+        if k == "name":
+            n = e[2]
+            if any(n in s for s in self.scopes):
+                return
+            if n in B.EFFECT or (n in self.u.fns and self.u.fns[n].effect):
+                self.needs_effect(f"`{n}`", line)
+            elif n not in self.u.fns and n not in B.PURE:
+                self.u.note(line, "undefined", f"`{n}` is not defined", near(n, self.visible()))
+        elif k == "call":
+            name, args = target(e, self.u)
+            if not name:
+                self.expr(e[2])
+                if e[2][0] == "field" and e[2][3] in FOREIGN:
+                    self.u.note(line, "undefined", f"`{e[2][3]}` is not defined", near(e[2][3], ()))
+            else:
+                self.expr(("name", line, name))
+            for a in args:
+                self.expr(a[3] if a[0] == "named" else a)
+                if a[0] == "named" and not name:
+                    self.u.note(line, "arguments", "named arguments only work when calling a function by its name")
+            if name:
+                f = function(name, self.u)
+                try:
+                    args = arrange(f, args)
+                except ValueError as p:
+                    self.u.note(line, "arguments", *p.args)
+                    return
+                if name in ("match", "match_all", "match_replace"):
+                    self.pattern(args[1])
+                elif name == "find" and any(a[0] == "lit" and isinstance(a[2], str) and REGEX.search(a[2]) for a in args):
+                    self.u.note(line, "pattern", "`find` looks for plain text, but this is a regular expression", "write `match(text, '...')`, which gives {text, groups, at}; for the position alone add `.at`")
+                self.argument_kinds(f, name, args, line)
+        elif k == "bin":
+            self.expr(e[3])
+            self.expr(e[4])
+            self.operator(e)
+        elif k in ("logic", "not"):
+            for x in e[-2:] if k == "logic" else e[2:]:
+                self.condition(x, f"each side of `{e[2]}`" if k == "logic" else "the value after `not`")
+        elif k == "ifx":
+            self.condition(e[2], "an `if` condition")
+            self.expr(e[3])
+            self.expr(e[4])
+        elif k == "lambda":
+            self.scopes.append({})
+            known = dict(self.kinds)
+            for p in e[2]:
+                self.scopes[-1][p], self.kinds[p] = False, None
+                if function(p, self.u):
+                    self.u.note(line, "shadow", f"`{p}` is a function", "pick another name")
+            self.expr(e[3])
+            self.scopes.pop()
+            self.kinds = known
+        elif k == "map":
+            for a, b in e[2]:
+                self.expr(a)
+                self.expr(b)
+        elif k in ("list", "text"):
+            for x in e[2]:
+                if not isinstance(x, str):
+                    self.expr(x)
+        elif k == "named":
+            self.u.note(line, "arguments", "a named argument can only appear in a call")
+        elif k != "lit":
+            for x in e[2:]:
+                if isinstance(x, tuple):
+                    self.expr(x)
+
+    def argument_kinds(self, f, name, args, line):
+        for i, a in enumerate(args):
+            got = infer(a, self.kinds, self.u) if a else None
+            if got is None:
+                continue
+            if isinstance(f, Function):
+                spec = f.specs[i][1]
+                if spec and spec[0] not in ("any", got) and not (got == "none" and spec[1]):
+                    self.u.note(line, "kind", f"`{name}`: `{f.params[i]}` must be {B.kind_text(spec)}, got {got}")
+            else:
+                c = f.spec[i]
+                if c != "a" and got not in B.KIND_WORD[c].replace(" or ", ", ").split(", "):
+                    self.u.note(line, "kind", f"`{name}`: argument {i + 1} must be {B.KIND_WORD[c]}, got {got}")
+
+    def operator(self, e):
+        _, line, op, left, right = e
+        a, b = infer(left, self.kinds, self.u), infer(right, self.kinds, self.u)
+        if op == "matches":
+            self.pattern(right)
+        if not a or not b:
+            return
+        if op in ("==", "!="):
+            if a != b and "none" not in (a, b):
+                self.u.note(line, "kind", f"comparing {a} with {b} is always false", "convert one side: `number(x)` or `text(x)`")
+        elif op in ("<", "<=", ">", ">="):
+            if a != b or a not in ("number", "text"):
+                self.u.note(line, "kind", f"cannot order {a} and {b}")
+        elif op == "matches":
+            if (a, b) != ("text", "text"):
+                self.u.note(line, "kind", f"`matches` needs text on both sides, got {a} and {b}")
+        elif op == "in":
+            if b not in ("list", "map", "text") or (b == "text" and a != "text"):
+                self.u.note(line, "kind", f"cannot look for {a} in {b}")
+        elif not (a == b == "number" or (op == "+" and a == b and a in ("text", "list"))):
+            self.u.note(line, "kind", f"cannot compute {a} {op} {b}", 'to build text write "{a} and {b}"' if "text" in (a, b) else None)

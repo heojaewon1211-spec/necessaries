@@ -1,0 +1,417 @@
+"""ground run|check|test|fmt FILE, ground -c CODE, ground repl, ground guide"""
+import json
+import os
+import sys
+
+from . import __version__
+from . import builtin as B
+from .builtin import Failure, kind, text
+from .check import UNITS, Function, load, problems
+from .check import OWN, Unit, separate
+from .compiler import Compiler, names_in
+from .machine import Machine, strip
+from .syntax import Problem
+
+HELP = """Ground {v}, a language for code written by an AI
+
+  ground run FILE [ARGS]     check, then run          --strict  exit 3 when the result rests on a guess
+  ground check FILE...       find every problem       --json    problems as JSON, for tools
+  ground test FILE...        run the examples         --strong  also find examples that prove too little
+  ground fmt FILE...         fix indentation          --check   only report, change nothing
+  ground -c 'CODE'           run a piece of code
+  ground repl                try things line by line
+  ground guide               the whole language on one page
+"""
+
+
+def where(p):
+    if not p.file:
+        return "ground"
+    path = p.file.path
+    near = os.path.relpath(path)
+    return path if near.startswith("..") else near
+
+
+def report(p):
+    rows = [f"{where(p)}:{p.line or 1}: {p.code}: {p.message}"]
+    if p.file and p.line and p.line <= len(p.file.lines):
+        rows.append(f"    {p.line} | {p.file.lines[p.line - 1].strip()}")
+    if p.fix:
+        rows.append(f"    fix: {p.fix}")
+    vals = [f"{k}={json.dumps(v[:60], ensure_ascii=False) if isinstance(v, str) else text(v)[:60]}" for k, v in list((p.values or {}).items())[-8:]
+            if not callable(v) and not isinstance(v, Function)]
+    if vals:
+        rows.append(f"    values here: {', '.join(vals)}")
+    return "\n".join(rows).replace(OWN, "")
+
+
+def as_json(found):
+    return json.dumps([{"file": where(p), "line": p.line or 1, "code": p.code, "message": p.message, "fix": p.fix} for p in found], ensure_ascii=False)
+
+
+def uses_guess(node):
+    if isinstance(node, tuple) and node and node[0] == "guess":
+        return True
+    return isinstance(node, (tuple, list)) and any(uses_guess(x) for x in node)
+
+
+def family(unit):
+    out = []
+    for lib in unit.libs:
+        out += [u for u in family(lib) if u not in out]
+    return out + [unit]
+
+
+def interpret(unit, machine):
+    """Run through the reference interpreter."""
+    for u in family(unit):
+        u.globals = {None: frozenset()}
+        for f in u.own:
+            f.code = None
+        machine.block(u.body, u)(u.globals)
+
+
+def execute(unit, strict=False, reference=False):
+    """Run a checked program. Returns the exit code."""
+    code, machine, compiled = 0, None, None
+    try:
+        if reference or any(uses_guess(u.body) for u in family(unit)):
+            sys.setrecursionlimit(20000)
+            machine = Machine(strict)
+            interpret(unit, machine)
+        else:
+            sys.setrecursionlimit(5000)
+            compiled = Compiler(unit)
+            compiled.load()
+            compiled.run()
+    except SystemExit as e:
+        code = e.code or 0
+    except KeyboardInterrupt:
+        code = 130
+    except BrokenPipeError:
+        raise
+    except Exception as e:
+        if compiled:
+            e = compiled.explain(e)
+        elif isinstance(e, RecursionError):
+            e = Problem("depth", "a function calls itself without end")
+        elif not isinstance(e, Problem):
+            e = Problem("type", f"{e.__class__.__name__}: {e}")
+        sys.stdout.flush()
+        print(report(e), file=sys.stderr)
+        code = 1
+    if machine and machine.rested:
+        print("\nThis output rests on guesses:")
+        for (place, value, reason), n in machine.rested.items():
+            print(f"  [guess {n}] {value} at {place}: {reason}")
+        if strict and not code:
+            code = 3
+    return code
+
+
+# ---------------------------------------------------------------- test
+
+def run_examples(units, main):
+    """Run every example through the engine that would run the program."""
+    failed, passed = [], 0
+
+    def judge(u, f, line, wants_value, got, want):
+        nonlocal passed
+        try:
+            g = got()
+        except Exception as e:
+            if isinstance(e, Failure) and not wants_value:
+                passed += 1
+                return
+            e = compiled.explain(e) if compiled else e if isinstance(e, Problem) else Problem("type", str(e))
+            inner = f" (line {e.line})" if e.line and e.line != line else ""
+            failed.append(Problem("example", f"{'failed' if isinstance(e, Failure) else 'error'}: {e.message}{inner}", line, e.fix, u))
+            return
+        if not wants_value:
+            failed.append(Problem("example", f"expected `{f.name}` to fail, got {text(g)}", line, None, u))
+            return
+        w = want()
+        if kind(g) == kind(w) and g == w:
+            passed += 1
+        else:
+            failed.append(Problem("example", f"got {text(g)}, expected {text(w)}", line, None, u))
+
+    compiled = None
+    if any(uses_guess(u.body) for u in units):
+        sys.setrecursionlimit(20000)
+        machine = Machine()
+        constants(units, machine)
+        for u in units:
+            for f in u.own:
+                for line, call, want in f.examples:
+                    judge(u, f, line, want is not None, lambda: strip(machine.expr(call, u)(dict(u.globals)))[0],
+                          lambda: strip(machine.expr(want, u)(dict(u.globals)))[0])
+    else:
+        sys.setrecursionlimit(5000)
+        compiled = Compiler(main, examples=True)
+        compiled.load()
+        compiled.run()
+        for n, (u, f, line, wants_value) in enumerate(compiled.tests, 1):
+            judge(u, f, line, wants_value, compiled.space[f"got{n}"], compiled.space[f"want{n}"])
+    return passed, failed
+
+
+def constants(units, machine):
+    """The top-level `let`s that need no effects, so that examples can use them."""
+    for u in units:
+        u.globals = {None: frozenset()}
+        for f in u.own:
+            f.code = None
+        for s in u.body:
+            if s[0] == "let":
+                used = names_in(s[3], set())
+                if not any(n in B.EFFECT or (n in u.fns and u.fns[n].effect) for n in used):
+                    try:
+                        machine.block([s], u)(u.globals)
+                    except Problem:
+                        pass  # it depends on something that needs effects
+
+
+SWAPS = {"==": "!=", "!=": "==", "<": "<=", "<=": "<", ">": ">=", ">=": ">", "+": "-", "-": "+", "*": "/", "/": "*", "//": "*", "and": "or", "or": "and"}
+
+
+def variants(node):
+    """Every copy of `node` with one small mistake put in, as (line, what changed, copy)."""
+    if isinstance(node, list):
+        for i, x in enumerate(node):
+            for line, what, new in variants(x):
+                yield line, what, node[:i] + [new] + node[i + 1:]
+        return
+    if not isinstance(node, tuple) or not node:
+        return
+    k = node[0]
+    if k in ("bin", "logic") and len(node) == 5 and node[2] in SWAPS:
+        yield node[1], f"`{node[2]}` became `{SWAPS[node[2]]}`", node[:2] + (SWAPS[node[2]],) + node[3:]
+    elif k == "lit" and len(node) == 3 and node[2].__class__ is int:
+        yield node[1], f"{node[2]} became {node[2] + 1}", node[:2] + (node[2] + 1,)
+    elif k == "lit" and len(node) == 3 and node[2].__class__ is bool:
+        yield node[1], f"{text(node[2])} became {text(not node[2])}", node[:2] + (not node[2],)
+    elif k == "not" and len(node) == 3:
+        yield node[1], "`not` was removed", node[2]
+    for i, x in enumerate(node):
+        if isinstance(x, (tuple, list)):
+            for line, what, new in variants(x):
+                yield line, what, node[:i] + (new,) + node[i + 1:]
+
+
+def weak_examples(units):
+    """Mistakes that no example of the function notices."""
+    sys.setrecursionlimit(20000)
+    machine, out, tried = Machine(), [], 0
+    constants(units, machine)
+
+    def holds(u, f):
+        for line, call, want in f.examples:
+            try:
+                got = strip(machine.expr(call, u)(dict(u.globals)))[0]
+                if want is None:
+                    return False
+                exp = strip(machine.expr(want, u)(dict(u.globals)))[0]
+                if kind(got) != kind(exp) or got != exp:
+                    return False
+            except Failure:
+                if want is not None:
+                    return False
+            except Exception:
+                return False
+        return True
+    for u in units:
+        for f in u.own:
+            original = f.body
+            if not f.examples or not holds(u, f):
+                continue
+            for line, what, body in variants(original):
+                tried += 1
+                f.body, f.code = body, None
+                if holds(u, f):
+                    out.append(Problem("weak", f"{what}, and every example of `{f.name}` still passes", line, "add an example that would notice, unless the two really are the same", u))
+            f.body, f.code = original, None
+    return tried, out
+
+
+def test(paths, strong):
+    code = 0
+    for path in paths:
+        UNITS.clear()
+        main = prepare(path)
+        units = family(main)
+        passed, failed = run_examples(units, main)
+        for p in failed:
+            print(report(p))
+        if strong and not failed:
+            tried, weak = weak_examples([main])
+            for p in weak:
+                print(report(p))
+            print(f"{path}: {tried - len(weak)} of {tried} small mistakes would be noticed")
+            code = code or (1 if weak else 0)
+        print(f"{path}: {passed} example(s) passed, {len(failed)} failed")
+        code = 1 if failed else code
+    return code
+
+
+# ---------------------------------------------------------------- the rest
+
+class Stop(Exception):
+    def __init__(self, found):
+        self.found = found
+
+
+def prepare(path, src=None):
+    try:
+        if src is None:
+            unit = load(path)
+        else:
+            unit = UNITS[path] = Unit(path, src=src)
+    except Problem as p:
+        raise Stop([p]) from None
+    found = problems()
+    if found:
+        raise Stop(found)
+    return unit
+
+
+def repl():
+    from .check import Checker
+    print(f"Ground {__version__}. Type an expression or a statement; empty line or Ctrl-D to leave.")
+    unit = Unit("repl", src="")
+    machine, checker, buffer = Machine(), Checker(unit), ""
+    unit.globals = {None: frozenset()}
+    sys.setrecursionlimit(20000)
+    while True:
+        try:
+            line = input("... " if buffer else "> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not buffer and not line.strip():
+            return 0
+        buffer += line + "\n"
+        try:
+            piece = Unit("repl", src="")
+            from .syntax import parse
+            nodes = separate(parse(buffer))
+        except Problem as p:
+            if line.strip() and ("never closed" in p.message or "end of file" in p.message):
+                continue
+            p.file, buffer = None, ""
+            print(report(p))
+            continue
+        unit.lines, buffer, unit.problems = buffer.splitlines(), "", []
+        del piece
+        for s in nodes:
+            if s[0] == "use":
+                print("`use` works in files, not here")
+                continue
+            if s[0] == "fn":
+                f = Function(s, unit)
+                old = unit.fns.get(s[2])
+                if old:
+                    old.__dict__.update(f.__dict__)
+                    f = old
+                unit.fns[s[2]], unit.own = f, [f]
+                checker.run_functions()
+            else:
+                if s[0] == "let":
+                    checker.scopes[0].pop(s[2], None)
+                if s[0] == "expr" and s[2][0] != "call":
+                    checker.expr(s[2])
+                else:
+                    checker.stmt(s)
+            if unit.problems:
+                print("\n".join(report(p) for p in unit.problems))
+                break
+            try:
+                if s[0] == "expr":
+                    v = machine.expr(s[2], unit)(unit.globals)
+                    if strip(v)[0] is not None:
+                        machine.show(v, 40)
+                elif s[0] != "fn":
+                    machine.block([s], unit)(unit.globals)
+            except Problem as p:
+                p.values = None
+                print(report(p))
+            except SystemExit:
+                return 0
+
+
+def options(argv, known):
+    """Split leading options from the rest."""
+    chosen = set()
+    while argv and argv[0].startswith("--"):
+        if argv[0] not in known:
+            raise Stop([Problem("option", f"unknown option {argv[0]}", None, f"this command takes {', '.join(known) or 'no options'}")])
+        chosen.add(argv.pop(0))
+    return chosen
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(HELP.format(v=__version__))
+        return 0
+    verb = argv.pop(0)
+    chosen = set()
+    try:
+        if verb in ("--version", "version"):
+            print(__version__)
+            return 0
+        if verb == "guide":
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDE.md"), encoding="utf-8") as f:
+                print(f.read().rstrip())
+            return 0
+        if verb == "repl":
+            return repl()
+        if verb == "-c":
+            if not argv:
+                raise Stop([Problem("option", "-c needs code", None, "ground -c 'show 1 + 1'")])
+            src = argv.pop(0)
+            B.ARGS[:] = argv
+            return execute(prepare("command", src))
+        if verb.endswith(".gnd"):  # `ground file.gnd` means run
+            argv.insert(0, verb)
+            verb = "run"
+        flags = {"run": ["--strict", "--json", "--reference"], "check": ["--json"], "test": ["--strong", "--json"], "fmt": ["--check"]}
+        if verb not in flags:
+            raise Stop([Problem("option", f"unknown command {verb}", None, "see `ground help`")])
+        chosen = options(argv, flags[verb])
+        if not argv:
+            raise Stop([Problem("option", f"{verb} needs a file", None, f"ground {verb} FILE.gnd")])
+        if verb == "run":
+            path = argv.pop(0)
+            B.ARGS[:] = argv
+            return execute(prepare(path), "--strict" in chosen, "--reference" in chosen)
+        if verb == "check":
+            for path in argv:
+                prepare(path)
+            print("[]" if "--json" in chosen else "ok")
+            return 0
+        if verb == "fmt":
+            from .format import fmt
+            return fmt(argv, "--check" in chosen)
+        return test(argv, "--strong" in chosen)
+    except Stop as stop:
+        sys.stdout.flush()
+        if "--json" in chosen:
+            print(as_json(stop.found))
+        else:
+            print("\n".join(report(p) for p in stop.found), file=sys.stderr)
+            print(f"{len(stop.found)} problem(s); nothing was run", file=sys.stderr)
+        return 2
+
+
+def entry():
+    try:
+        code = main()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        code = 1
+    sys.exit(code)

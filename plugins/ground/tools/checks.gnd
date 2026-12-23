@@ -7,8 +7,8 @@ let CHECKER = '\b(pytest|unittest|tox|jest|vitest|mocha|playwright test|cypress 
 fn masked(cmd)
   example masked("grep 'a|b' x") is "grep Q x"
   example masked("cat <<'E'\na | b\nE\nls") is "cat H\nls"
-  let no_docs = sub('(?s)<<-?\s*[' + "'" + '"]?(\w+)[' + "'" + '"]?.*?\n\s*\1(?=\n|$)', "H", cmd)
-  return sub('"(?:\\.|[^"\\])*"|' + "'[^']*'", "Q", no_docs)
+  let no_docs = match_replace(cmd, '(?s)<<-?\s*[' + "'" + '"]?(\w+)[' + "'" + '"]?.*?\n\s*\1(?=\n|$)', "H")
+  return match_replace(no_docs, '"(?:\\.|[^"\\])*"|' + "'[^']*'", "Q")
 end masked
 
 fn checker(cmd)
@@ -16,9 +16,9 @@ fn checker(cmd)
   example checker("git commit -m 'run pytest'") is ""
   example checker("pip install pytest") is ""
   example checker("npm test") is "npm test"
-  for part in split(sub('&&|\|\||[;\n|]', "\0", masked(cmd)), "\0")
+  for part in split(match_replace(masked(cmd), '&&|\|\||[;\n|]', "\0"), "\0")
     if not (part matches '\b(install|add|grep|rg|which|cat|echo|uninstall|find|ls)\b')
-      for m in find_all(CHECKER, part)
+      for m in match_all(part, CHECKER)
         return m.groups[0]
       end for
     end if
@@ -30,9 +30,9 @@ end checker
 fn command_key(cmd)
   example command_key("cd /a && pytest -q x.py 2>&1 | tail -5") is "pytest -q x.py"
   example command_key("pytest  -q x.py") is "pytest -q x.py"
-  let one = sub('^\s*cd\s+\S+\s*(&&|;)\s*', "", cmd)
-  let cut = sub('\s*(\d?>&\d|&>\s*\S+|\d?>\s*\S+|\|\s*(tail|head|tee|grep|cat|sed|less)\b.*|;\s*echo\b.*|\|\|\s*true.*)', "", one)
-  return trim(sub('\s+', " ", cut))
+  let one = match_replace(cmd, '^\s*cd\s+\S+\s*(&&|;)\s*', "")
+  let cut = match_replace(one, '\s*(\d?>&\d|&>\s*\S+|\d?>\s*\S+|\|\s*(tail|head|tee|grep|cat|sed|less)\b.*|;\s*echo\b.*|\|\|\s*true.*)', "")
+  return trim(match_replace(cut, '\s+', " "))
 end command_key
 
 fn says_failed(out)

@@ -6,7 +6,7 @@ use "tripwires.gnd"
 fn last_pipeline(cmd)
   example last_pipeline("cd a && grep x . | head -5") is ["grep x .", "head -5"]
   example last_pipeline("a || b") is ["b"]
-  let parts = split(sub('&&|\|\||[;\n]', "\0", trim(masked(cmd))), "\0")
+  let parts = split(match_replace(trim(masked(cmd)), '&&|\|\||[;\n]', "\0"), "\0")
   return split(replace(parts[-1], "|&", "|"), "|") |> map(p -> trim(p))
 end last_pipeline
 
@@ -29,7 +29,7 @@ fn misleading(cmd, out)
     push(notes, "The success status here belongs to `{clip(last, 40)}`, not to `{tool}`: a failure of `{tool}` would look the same. The output has no clear pass line either. Rerun with `set -o pipefail` before treating this as passing.")
   end if
   if len(stages) > 1 and last matches '^head\b' and stages[0] matches '^(git\s+(grep|log|ls-files|diff)|grep|rg|find|fd|ls)\b'
-    let n = number((find('-n?\s*(\d+)', last)).groups[0]) ?? 10
+    let n = number((match(last, '-n?\s*(\d+)')).groups[0]) ?? 10
     if len(lines(out)) == n
       push(notes, "`{clip(last, 40)}` returned exactly {n} lines, so the search was cut off and there may be more matches. Do not conclude that these are all of them.")
     end if

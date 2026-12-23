@@ -26,14 +26,14 @@ fn values_in(s)
   var rest = s
   let out = []
   for shape in SHAPES
-    for m in find_all(shape.re, rest)
+    for m in match_all(rest, shape.re)
       let named = join(m.groups, "")
-      let v = sub('[.,;:]+$', "", if named == "" then m.text else named)
+      let v = match_replace(if named == "" then m.text else named, '[.,;:]+$', "")
       if v not in ORDINARY
         push(out, {value: v, what: shape.what})
       end if
     end for
-    rest = sub(shape.re, " ", rest)
+    rest = match_replace(rest, shape.re, " ")
   end for
   return out
 end values_in
