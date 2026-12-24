@@ -263,7 +263,15 @@ class Machine:
                     c, i = box(fr), strip(key(fr))[0]
                     put(c.v if isinstance(c, Guess) else c, i, wrap(value(fr), self.pc))
         elif k == "if":
-            arms = [(self.expr(c, u), self.block(b, u)) for c, b in s[2]]
+            def there(run, line):  # an `elif` has a line of its own
+                def test(fr):
+                    try:
+                        return run(fr)
+                    except Problem as p:
+                        p.line = p.line or line
+                        raise
+                return test
+            arms = [(self.expr(c, u) if i == 0 else there(self.expr(c, u), c[1]), self.block(b, u)) for i, (c, b) in enumerate(s[2])]
             other, names = self.block(s[3], u), changed([s])
             leaves, skips = jumps([s], ("return",)), jumps([s], ("break", "continue"))
 

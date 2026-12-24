@@ -3,7 +3,7 @@ It must stay small, because every start loads it; see start.py."""
 import _operator as operator  # `operator` itself loads more
 import sys
 from _collections import _count_elements, defaultdict
-from itertools import repeat
+from itertools import chain, repeat
 
 from . import builtin as B
 from .builtin import Failure, bug, kind, text
@@ -180,12 +180,12 @@ def call(f, *args):
     return f(*args)
 
 
-LOST = (IndexError, KeyError, TypeError)
+LOST = (IndexError, KeyError, TypeError, ZeroDivisionError)
 
 
 def lost(exc):
     """The Problem that a plain Python error stands for. Compiled code leaves `list[i]` and `map.key` unguarded where it
-    can be looked at again; `_risky` has the source of each such access, by line."""
+    can be looked at again; `_risky` has the source of each such access, by line, or of a whole expression with every check in it."""
     tb = exc.__traceback__
     while tb.tb_next:
         tb = tb.tb_next
@@ -193,7 +193,10 @@ def lost(exc):
         space, local = tb.tb_frame.f_globals, tb.tb_frame.f_locals
         for a, i in space["_risky"].get(tb.tb_lineno, ()):
             try:
-                index(eval(a, space, local), eval(i, space, local))
+                if a is None:
+                    eval(i, space, local)
+                else:
+                    index(eval(a, space, local), eval(i, space, local))
             except Problem as p:
                 return p
             except Exception:
@@ -345,6 +348,25 @@ def twice(search):
     return again
 
 
+def many(work, xs):
+    """`work` on all of xs: a list with one value for each. Nothing in it changes anything outside, so as soon as it turns
+    out to take long, all processors share the rest. The result, a failure and its place are those of doing it in order."""
+    n = len(xs)
+    if n < 4:
+        return work(xs)
+    from time import perf_counter
+    start, out, at, size = perf_counter(), [], 0, 1
+    while at < n:
+        out += work(xs[at:at + size])
+        at += size
+        spent = perf_counter() - start
+        if spent > 0.01 and spent / at * (n - at) > 0.03:
+            from .share import share
+            return out + share(work, xs[at:], out)
+        size *= 2
+    return out
+
+
 def recall(raw, words):
     """A pure function that calls itself more than once is asked the same things again and again, so remember its
     answers. Only whole numbers and texts are looked up: 1, 1.0 and true would be the same key."""
@@ -378,6 +400,20 @@ def recall(raw, words):
     return f
 
 
+def every(xs, item):
+    """`fits` for all of a list of numbers, texts or bools, or None when they must be seen one by one."""
+    if item.optional or item.choices or item.form and item.form != "int":
+        return None
+    kinds = set(map(type, xs))
+    if not kinds <= ({int} if item.form else PLAINLY[item.base]):
+        return False
+    if xs and (item.low is not None or item.high is not None):
+        if kinds != {int}:
+            return None  # `nan` is neither below nor above anything
+        return (item.low is None or min(xs) >= item.low) and (item.high is None or max(xs) <= item.high)
+    return True
+
+
 def fits(v, spec):
     """A fast look: True when a value certainly is of its kind, False when that needs a closer one."""
     base, c = spec.base, v.__class__
@@ -387,8 +423,13 @@ def fits(v, spec):
         item = spec.item
         if item is None or item.base == "any":
             return True
-        if item.plain() and item.base in PLAINLY:
-            return set(map(type, v)) <= PLAINLY[item.base]
+        if item.base in PLAINLY:
+            quick = every(v, item)
+            return quick if quick is not None else all(fits(x, item) for x in v)
+        if item.base == "list" and item.item and item.item.base in PLAINLY and not item.key and set(map(type, v)) == {list}:
+            quick = every(list(chain.from_iterable(v)), item.item)
+            if quick is not None:
+                return quick
         return all(fits(x, item) for x in v)
     if spec.plain():
         return base in PLAINLY and c in PLAINLY[base]
@@ -405,8 +446,8 @@ def check(v, spec, what):
 RUNTIME = {"_call": call, "_fallback": fallback, "_attempt": attempt, "_settle": settle, "_put": put, "_one": one, "_two": two,
            "_range": counting, "_show": show, "_failed": failed, "_not_list": not_list, "_truth": truth, "_text": text, "_bool": boolean,
            "_eq": equal, "_less": less, "_arith": arith, "_in": inside, "_match": match, "_index": index, "_check": check, "_as": B.read_as, "_promise": keep_promise,
-           "_too_long": too_long, "_rounds": turns, "_D": DEFAULT, "_NUM": NUM, "_ADD": (int, float, str, list), "_ORDER": (int, float, str), "_div": div, "_floor": floor, "_rest": rest,
-           "_count": count, "_found": found, "_groups": groups, "_group": group, "_sort": B.sort, "_sum": B.add_up, "_ranked": B.ranked, "_zero": zero, "_json": B.from_json, "_risky": {}, "_recall": recall, "_table": B.table, "_SIZED": SIZED, "_gone": gone, "_GONE": GONE}
+           "_too_long": too_long, "_rounds": turns, "_times": repeat, "_D": DEFAULT, "_NUM": NUM, "_ADD": (int, float, str, list), "_ORDER": (int, float, str), "_div": div, "_floor": floor, "_rest": rest,
+           "_count": count, "_found": found, "_groups": groups, "_group": group, "_sort": B.sort, "_sum": B.add_up, "_ranked": B.ranked, "_zero": zero, "_json": B.from_json, "_risky": {}, "_recall": recall, "_many": many, "_sift": lambda xs, keep: [x for x, k in zip(xs, keep) if k], "_table": B.table, "_SIZED": SIZED, "_gone": gone, "_GONE": GONE}
 
 
 def give_rule(rule, direct, fields):

@@ -104,7 +104,7 @@ def keep(units, compiled, found):
             numbers[id(k)] = i = len(kinds)
             kinds.append(None)
             kinds[i] = (k.base, k.optional, number(k.item), k.low, k.high, k.form, k.choices, None if k.fields is None else [(n, number(f)) for n, f in k.fields.items()],
-                        k.name, [place[id(r)] for r in k.rules], k.key)
+                        k.name, [place[id(r)] for r in k.rules], k.key, k.cut)
         return numbers[id(k)]
     try:
         consts = [(n, (v.source, v.many) if hasattr(v, "source") else number(v)) for n, v in compiled.consts.items()]
@@ -153,7 +153,7 @@ def wake(data):
     for kind, k in zip(made, kinds):
         kind.item = None if k[2] is None else made[k[2]]
         kind.fields = None if k[7] is None else {n: made[i] for n, i in k[7]}
-        kind.rules, kind.key = [ruled[i] for i in k[9]], k[10]
+        kind.rules, kind.key, kind.cut = [ruled[i] for i in k[9]], k[10], k[11]
     space = dict(RUNTIME)
     for table in (B.PURE, B.EFFECT):
         for n, f in table.items():

@@ -782,7 +782,19 @@ def kind_text(spec, inside=False):
     else:
         low, high = ("" if x is None else text(x) for x in (spec.low, spec.high))
         out = f"text {spec.form}" if spec.form and spec.form[0] == "'" else (spec.form or spec.base) + (f" {low}..{high}" if low or high else "")
-    return out + ("?" if spec.optional else "")
+    return out + (f" '{spec.cut}'" if spec.cut and not spec.name else "") + ("?" if spec.optional else "")
+
+
+def taken(v, spec):
+    """What the pattern of a kind cuts out of a text: `number '(\\S+) kg'`, `{name: text, age: int} '(\\S+) is (\\d+)'`. None when it does not fit."""
+    rx = re.compile(spec.cut)
+    if spec.fields is None and not rx.groups:  # `number 'kg$'`: the one number in a text like that
+        found = re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\d.])", v) if rx.search(v) else ()
+        return found[0] if len(found) == 1 else None
+    m = rx.fullmatch(v)
+    if not m:
+        return None
+    return m.group(1) if spec.fields is None else dict(zip(spec.fields, m.groups("")))
 
 
 def sample(v):
@@ -932,6 +944,16 @@ def quick(spec):
 
         def go(v):
             return None if v is None or v == "" else need(v)
+    if spec.cut:
+        simple = go
+
+        def go(v):
+            if v.__class__ is not str:
+                return simple(v)
+            v = taken(v.strip(), spec)
+            if v is None:
+                raise Unusual
+            return simple(v)
     spec.quick = go
     return go
 
@@ -953,6 +975,12 @@ def convert(v, spec, at=""):
         v = v.strip()
         if v == "" and spec.optional:
             return None
+        if spec.cut:
+            got = taken(v, spec)
+            if got is None:
+                whole = re.search(spec.cut, v) and re.compile(spec.cut).groups
+                raise Failure(f"{at or 'the value'} must be {kind_text(spec)}, got {sample(v)}", "the pattern has to cover the whole text" if whole else None)
+            v = got
     if v is None:
         if spec.optional:
             return v
@@ -994,7 +1022,7 @@ def column(spec, cells):
     """Convert one column of texts at once. Raises Unusual when anything about it needs a closer look."""
     if spec.base == "any" or spec.base == "text" and spec.plain():
         return cells
-    if spec.base == "number" and not spec.optional:
+    if spec.base == "number" and not spec.optional and not spec.cut:
         if "_" in "".join(cells):
             raise Unusual
         try:
@@ -1005,6 +1033,8 @@ def column(spec, cells):
             if spec.low is not None and min(out) < spec.low or spec.high is not None and max(out) > spec.high:
                 raise Unusual
             return out
+    if spec.cut:
+        raise Unusual
     one = quick(spec)
     if spec.base == "text" and not spec.optional:  # certain texts, dates, times: every different one needs a look only once
         if all(one(c) == c for c in set(cells)):

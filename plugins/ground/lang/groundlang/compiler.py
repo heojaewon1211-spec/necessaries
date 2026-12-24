@@ -2,7 +2,7 @@
 reference for what the result must do. Every Python line remembers its Ground line, so errors point home."""
 from . import builtin as B
 from .check import OWN, Function, arrange, declared, function, infer, target
-from .facts import Facts, Whole, base
+from .facts import Facts, Whole, apart, base, quiet, surely
 from .runtime import FILE, RUNTIME, Pattern, explain, give_rule
 from .syntax import Kind
 
@@ -43,10 +43,16 @@ def flat(body):
             yield from flat(s[4])
 
 
+def goes_on(body):
+    """Is there a `continue` for the loop with this body?"""
+    return any(s[0] == "continue" or s[0] == "if" and (any(goes_on(b) for _, b in s[2]) or goes_on(s[3])) for s in body)
+
+
 class Compiler:
     def __init__(self, main, examples=False, only=None):
         self.space, self.consts, self.rules = dict(RUNTIME), {}, []
         self.facts = None      # what is known about the variables of the body being built
+        self.bold = False      # leave every access unguarded, see `hopeful`
         self.straight = False  # is this expression evaluated exactly once, before anything of its statement took effect?
         self.risky = {}        # Python line -> the unguarded list accesses on it, see runtime.lost
         self.pending = []
@@ -56,9 +62,10 @@ class Compiler:
         self.collect(main)
         self.main = main
         self.built = [f for u in self.units for f in u.own] if only is None else only
-        self.whole = None
+        self.whole = self.flow = None
         if only is None and not examples and len(self.built) < 150:  # an example or the interpreter may call a function with anything
-            self.whole = Whole(self.units, {u: self.outside(u) for u in self.units}).facts
+            whole = Whole(self.units, {u: self.outside(u) for u in self.units})
+            self.whole, self.given, self.flow = whole.facts, whole.given, whole.flow
         for f in self.built:
             self.function(f, f.unit)
         if only is not None:
@@ -176,7 +183,7 @@ class Compiler:
                 if default:
                     self.emit(f.line, f"if v_{p} is _D: v_{p} = {self.expr(default)}")
                 self.where[p] = "v_" + p
-                if spec:
+                if spec and not (self.whole and not default and surely(self.given[f][p], spec)):  # every call gives the right kind
                     self.check(f.line, "v_" + p, spec, f"`{f.name}`: `{p}`")
                 self.mixed.add(p)
                 self.kinds[p] = spec.known() if spec else None
@@ -281,6 +288,18 @@ class Compiler:
         self.code[top - 1] = head.replace(text, f"({t} := {text[1:-1]})", 1).replace(text, t)
         self.code[top:] = [x if "'" in x or '"' in x else x.replace(text, t) for x in body]
 
+    def chain(self, heads):
+        """`if xs[i] == a`, `elif xs[i] < b`: nothing happens between these questions, so look it up once."""
+        first = self.code[heads[0]] if len(heads) > 1 and None not in heads else ""
+        found = B.re.search(r"\bv_\w+\[v_\w+\]", first)
+        if not found or B.re.search(r" and | or | if | for |lambda|not ", first[:found.start()].strip()[3:]) or any(B.re.search(r"['\"][^'\"]*v_| for |lambda", self.code[h]) for h in heads) or not any(found[0] in self.code[h] for h in heads[1:]):
+            return
+        t = self.temp()
+        self.code[heads[0]] = first.replace(found[0], f"({t} := {found[0]})", 1)
+        self.code[heads[0]] = self.code[heads[0]][:found.end() + len(t) + 6] + self.code[heads[0]][found.end() + len(t) + 6:].replace(found[0], t)
+        for h in heads[1:]:
+            self.code[h] = self.code[h].replace(found[0], t)
+
     def ahead(self, top, most):
         """`a[i][k]` in a loop over `k`: look up `a[i]` before the loop. Only for one line that calls and changes nothing,
         and only the first access on it, so that whatever fails is still what fails first."""
@@ -318,18 +337,41 @@ class Compiler:
                 return True
             if e[0] == "call":
                 name, _ = target(e, self.unit)
-                if not name or name == "push" or isinstance(function(name, self.unit), Function):
+                f = name and function(name, self.unit)
+                if not name or name == "push" or isinstance(f, Function) and (f.effect or not quiet(f)):
                     return False
         return not isinstance(e, (tuple, list)) or all(map(self.still, e))
+
+    def parts(self, e):
+        """What is worked out before anything of e happens: of a call of a function, what it is given."""
+        if e.__class__ is tuple and e and e[0] == "call":
+            name, args = target(e, self.unit)
+            f = name and function(name, self.unit)
+            if isinstance(f, Function) or name == "push" and f is B.PURE["push"]:
+                return args
+        return [e]
+
+    def nearly(self, e):
+        """The type of e when it is not `none`; with `none`, Python stops where Ground does."""
+        t = self.type(e)
+        return t if t is not None or not self.whole or not self.flow else self.flow.nearly(e)
 
     def simple(self, e):
         """An expression that can be evaluated twice: names, constants, whole-number arithmetic and unguarded accesses."""
         if e[0] == "name":
-            return e[2] in self.where
+            return e[2] in self.where or self.facts is not None and e[2] in self.facts.types
         if e[0] == "lit":
             return True
+        if e[0] == "call":
+            name, args = target(e, self.unit)
+            return name == "len" and not isinstance(function(name, self.unit), Function) and len(args) == 1 and args[0][0] == "name" and self.simple(args[0]) and (self.type(args[0]) == "text" or self.type(args[0]).__class__ is tuple)
         if e[0] == "bin":
+            if e[2] in ("%", "//") and e[4][0] == "lit" and e[4][2]:
+                return self.is_int(e[3]) and self.is_int(e[4]) and self.simple(e[3])
             return e[2] in ("+", "-", "*") and self.is_int(e[3]) and self.is_int(e[4]) and self.simple(e[3]) and self.simple(e[4])
+        if e[0] == "field":
+            t = self.type(e[2])
+            return t.__class__ is tuple and t[0] == "rec" and any(k == e[3] for k, _ in t[1]) and self.simple(e[2])
         return e[0] == "index" and self.direct(e)
 
     def listed(self, e):
@@ -370,24 +412,57 @@ class Compiler:
     def direct(self, e):
         """Can `list[i]` be left to Python, which only fails when i is outside? runtime.lost words that failure."""
         t = self.type(e[2])
-        return self.straight and t.__class__ is tuple and t[0] == "list" and self.is_int(e[3]) and self.simple(e[2]) and self.simple(e[3])
+        return (self.straight or self.bold) and (self.is_int(e[3]) if t == "text" or t.__class__ is tuple and t[0] == "list" else t.__class__ is tuple and self.type(e[3]) in ("int", "text")) and self.simple(e[2]) and self.simple(e[3])
+
+    def hopeful(self, build):
+        """`a and xs[i]`: whether `xs[i]` is looked at depends on a, so it needs a check, or a second look when it failed.
+        This leaves the check out, and has the whole expression with all its checks worked out again after a failure."""
+        if not self.straight:
+            return build()
+        before, self.pending = self.pending, []
+        plain, simple, self.pending, self.straight = build(), self.pending, [], False
+        if "if -len(" not in plain and " in " not in plain and "_index(" not in plain and " else _arith(" not in plain and "_zero(" not in plain:
+            self.pending, self.straight = before + simple, True
+            return plain
+        careful, self.bold = build(), True
+        fast, self.bold, self.straight, self.pending = build(), False, True, before + simple
+        if B.re.search(r"\bfor\b|\blambda\b|:= .*if -len\(|_index", fast) or B.re.search(r"\bfor\b|\blambda\b", careful):
+            return plain
+        self.pending = before + [(None, careful)]
+        return fast
 
     def stmt(self, s):
         k, line = s[0], s[1]
-        self.straight = k in ("let", "set", "return", "require", "show", "for", "expr") and self.facts is not None and (k != "return" or len(s) == 3) and self.still(list(s[2:4]))
+        self.straight = k in ("let", "set", "return", "require", "show", "for", "expr") and self.facts is not None and (k != "return" or len(s) == 3) and self.still(self.parts(s[3] if k in ("let", "set") else s[2]) + ([] if k in ("let", "return", "expr") else [s[2], s[3]] if k in ("show", "require", "for") else [s[2]]))
         if k == "let":
-            value, known = self.expr(s[3]), self.infer(s[3])
+            value, known = self.hopeful(lambda: self.expr(s[3])), self.infer(s[3])
             self.emit(line, f"{self.bind(s[2], known)} = {value}")
         elif k == "set":
             e = s[2]
-            value = self.expr(s[3])
+            into = self.type(e[2]) if e[0] == "index" and e[2][0] in ("index", "field") else None
+            if into.__class__ is tuple and self.simple(e[2]) and self.direct(e):  # `grid[r][c] = x`
+                t = self.temp()
+                self.emit(line, f"{t} = {self.expr(e[2])}")
+                i = self.expr(e[3])
+                if "[" in i:  # the key can fail too, and does so before the value
+                    k = self.temp()
+                    self.emit(line, f"{k} = {i}")
+                    i = k
+                value = self.expr(s[3])
+                if into[0] == "list":
+                    self.pending.append((t, i))
+                self.emit(line, f"{t}[{i}] = {value}")
+                return
+            value, late, self.pending = self.expr(s[3]), self.pending, []  # the place is looked up before the value
             if e[0] == "name":
+                self.pending = late
                 self.learn(e[2], self.infer(s[3]))
                 self.emit(line, f"{self.python_name(e[2])} = {value}")
             else:
                 into, key = self.type(e[2]), e[3] if e[0] == "index" else ("lit", line, e[3])
                 if e[2][0] == "name" and into.__class__ is tuple and into[0] != "list" and self.type(key) in ("text", "int"):
                     a, i = self.expr(e[2]), self.expr(key)
+                    self.pending += late
                     if key[0] == "lit" or key[0] == "name":
                         self.emit(line, f"{a}[{i}] = {value}")
                     else:
@@ -397,21 +472,36 @@ class Compiler:
                 if e[2][0] == "name" and into.__class__ is tuple and self.simple(key) and self.still(s[3]):
                     a, i = self.expr(e[2]), self.expr(key)
                     if self.direct(("index", line, e[2], key)) and "[" not in i:
-                        self.pending.append((a, i))
+                        self.pending += [*late, (a, i)]
                         self.emit(line, f"{a}[{i}] = {value}")
                         return
+                    self.pending = []
+                if e[2][0] == "name" and self.simple(e[2]) and key[0] == "lit" and key[2].__class__ is str:
+                    a = self.expr(e[2])
+                    for test in (f"if {a}.__class__ is dict: {a}[{key[2]!r}] = {value}", f"else: _put({a}, {key[2]!r}, {value})"):
+                        self.pending = list(late)
+                        self.emit(line, test)
+                    return
                 t, i, v = self.temp(), self.temp(), self.temp()
-                self.emit(line, f"{t} = {self.expr(e[2])}; {i} = {self.expr(e[3]) if e[0] == 'index' else repr(e[3])}; {v} = {value}")
-                self.emit(line, f"if {t}.__class__ is dict and {i}.__class__ is str: {t}[{i}] = {v}")
+                place = f"{t} = {self.expr(e[2])}; {i} = {self.expr(e[3]) if e[0] == 'index' else repr(e[3])}"
+                self.pending += late
+                self.emit(line, f"{place}; {v} = {value}")
+                if into.__class__ is tuple and into[0] == "list" and self.is_int(key):
+                    self.emit(line, f"if -len({t}) <= {i} < len({t}): {t}[{i}] = {v}")
+                else:
+                    self.emit(line, f"if {t}.__class__ is dict and {i}.__class__ is str: {t}[{i}] = {v}")
                 self.emit(line, f"else: _put({t}, {i}, {v})")
         elif k == "if":
+            heads = []
             for i, (cond, body) in enumerate(s[2]):
                 self.straight = self.facts is not None and self.still(cond)
-                self.emit(line if i == 0 else cond[1], f"{'elif' if i else 'if'} {self.cond(cond, 'an `if` condition')}:")
+                self.emit(line if i == 0 else cond[1], f"{'elif' if i else 'if'} {self.hopeful(lambda: self.cond(cond, 'an `if` condition'))}:")
                 top = len(self.code)
+                heads += [top - 1] if self.still(cond) else [None]
                 self.nest(body, line)
                 if i == 0:
                     self.once(top)
+            self.chain(heads)
             if s[3]:
                 self.emit(line, "else:")
                 self.nest(s[3], line)
@@ -434,27 +524,51 @@ class Compiler:
             self.nest(s[4], line)
             if again:
                 self.ahead(top, again[1])
+        elif k == "while" and self.facts and self.type(s[2]) == "bool" and not goes_on(s[4]) and self.facts.ends_in_time(s[2], s[3], s[4]):
+            self.straight = self.still(s[2])
+            self.emit(line, f"while {self.hopeful(lambda: self.cond(s[2], 'a `while` condition'))}:")
+            self.nest(s[4], line)
         elif k == "while":
             most = self.temp()
             self.emit(line, f"{most} = {self.expr(s[3])}")
-            self.straight = self.facts is not None and self.still(s[2])
-            self.emit(line, f"for {self.temp()} in _rounds({most}):")
+            c, what, loop = s[2], "a `while` condition", f"_times(None, {most})" if self.is_int(s[3]) else f"_rounds({most})"
+            if s[3][0] == "lit" and s[3][2].__class__ is int and 0 < s[3][2] < 200:
+                loop = f"(None,) * {s[3][2]}"  # a constant for Python
+
+            def leave():
+                """Whether to go on is asked again each time."""
+                self.straight = self.facts is not None and self.still(c)
+                if c[0] == "bin" and c[2] in ("==", "!="):
+                    self.emit(line, f"if {self.hopeful(lambda: self.expr((*c[:2], '!=' if c[2] == '==' else '==', *c[3:])))}: break")
+                else:
+                    self.emit(line, f"if not {self.hopeful(lambda: self.cond(c, what))}: break")
+            if goes_on(s[4]):  # `continue` must not pass by the question
+                self.emit(line, f"for {self.temp()} in {loop}:")
+                self.pad += 1
+                leave()
+                self.pad -= 1
+                self.nest(s[4], line)
+                self.emit(line, "else:")
+                self.pad += 1
+                self.straight = False
+                self.emit(line, f"if {self.cond(c, what)}: raise _too_long({most})")
+                self.pad -= 1
+                return
+            if not self.is_int(s[3]):
+                loop = self.temp()
+                self.emit(line, f"{loop} = _rounds({most})")
+            self.straight = self.facts is not None and self.still(c)
+            self.emit(line, f"if {self.hopeful(lambda: self.cond(c, what))}:")
             self.pad += 1
-            straight = self.straight
-            c = s[2]
-            if c[0] == "bin" and c[2] in ("==", "!="):
-                self.emit(line, f"if {self.expr((*c[:2], '!=' if c[2] == '==' else '==', *c[3:]))}: break")
-            else:
-                self.emit(line, f"if not {self.cond(c, 'a `while` condition')}: break")
-            self.pad -= 1
+            self.emit(line, f"for {self.temp()} in {loop}:")
             self.nest(s[4], line)
-            self.straight = straight
-            self.emit(line, "else:")
             self.pad += 1
-            self.emit(line, f"if {self.cond(s[2], 'a `while` condition')}: raise _too_long({most})")
+            leave()
+            self.pad -= 1
+            self.emit(line, f"else: raise _too_long({most})")
             self.pad -= 1
         elif k == "return":
-            value = self.expr(s[2])
+            value = self.hopeful(lambda: self.expr(s[2]))
             if len(s) > 3:
                 self.emit(line, f"v_result = {value}")
                 saved = self.where, self.kinds
@@ -463,7 +577,7 @@ class Compiler:
                     self.emit(at, f"_promise({self.cond(promise, 'an `ensures` promise')}, v_result, {at})")
                 self.where, self.kinds = saved
                 value = "v_result"
-            if self.fn.gives:
+            if self.fn.gives and not (self.facts and surely(self.type(s[2]), self.fn.gives)):
                 value = f"_check({value}, {self.const(self.fn.gives)}, {f'the result of `{self.fn.name}`'!r})"
             self.emit(line, f"return {value}")
         elif k in ("break", "continue"):
@@ -477,7 +591,7 @@ class Compiler:
             if e[0] == "call" and target(e, self.unit)[0] == "push" and function("push", self.unit) is B.PURE["push"]:
                 args = target(e, self.unit)[1]
                 into = self.type(args[0])
-                if into.__class__ is tuple and into[0] == "list" and args[0][0] == "name":
+                if into.__class__ is tuple and into[0] == "list":
                     self.emit(line, f"{self.expr(args[0])}.append({self.expr(args[1])})")
                     return
             self.emit(line, self.expr(e))
@@ -512,7 +626,24 @@ class Compiler:
     def e_map(self, e):
         return "{" + ", ".join(f"{self.expr(a)}: {self.expr(b)}" for a, b in e[2]) + "}"
 
+    def between(self, a, b):
+        """`x >= 1 and x <= 9` as Python's `1 <= x <= 9`, which looks at x once."""
+        if a[0] == b[0] == "bin" and (a[2] in (">=", ">") and b[2] in ("<=", "<") or a[2] in ("<=", "<") and b[2] in (">=", ">")) and a[3] == b[3] and a[3][0] != "lit" and a[4][0] == b[4][0] == "lit":
+            kind = self.infer(a[3])
+            if kind in ("number", "text") and self.type(a[3]) is not None and kind == self.infer(a[4]) == self.infer(b[4]) and self.still(a[3]):
+                return f"({self.expr(a[4])} {({'>=': '<=', '>': '<', '<=': '>=', '<': '>'})[a[2]]} {self.expr(a[3])} {b[2]} {self.expr(b[4])})"
+        return None
+
     def e_logic(self, e):
+        if e[2] == "and":
+            left = e[3]
+            if left[0] == "logic" and left[2] == "and":
+                both = self.aside(lambda: self.between(left[4], e[4]))
+                if both:
+                    return f"({self.cond(left[3], 'the left side of `and`')} and {both})"
+            both = self.between(left, e[4])
+            if both:
+                return both
         return f"({self.cond(e[3], f'the left side of `{e[2]}`')} {e[2]} {self.aside(lambda: self.cond(e[4], f'the right side of `{e[2]}`'))})"
 
     def e_not(self, e):
@@ -523,7 +654,7 @@ class Compiler:
         return self.aside(lambda: f"({self.expr(e[3])} if {cond} else {self.expr(e[4])})")
 
     def e_try(self, e):
-        return self.aside(lambda: f"_attempt(lambda: {self.expr(e[2])})")
+        return self.guarded(lambda: f"_attempt(lambda: {self.expr(e[2])})")
 
     def e_as(self, e):
         if e[2][0] == "call" and e[3].base == "list" and e[3].item and e[3].item.fields and not e[3].optional:
@@ -541,7 +672,7 @@ class Compiler:
         return f"_settle({self.expr(e[2])}, {self.expr(e[3])})"
 
     def e_fallback(self, e):
-        return self.aside(lambda: self.fallback(e))
+        return self.guarded(lambda: self.fallback(e))
 
     def fallback(self, e):
         left, right = e[2], self.expr(e[3])
@@ -650,6 +781,8 @@ class Compiler:
             return f"({a} {op} {b})"
         if ka == kb and (op == "+" and ka in ("text", "list") or op in ("<", "<=", ">", ">=") and ka == "text"):
             return f"({a} {op} {b})"
+        if ka == kb == "number" and self.bold:
+            return f"({a} {op} {b})"
         if ka == kb == "number" and self.simple(right):
             return f"({a} {op} {b} if {b} else _arith({op!r}, {a}, {b}))" if self.simple(left) else f"({a} {op} ({b} or _zero({op!r})))"
         order = op in ("<", "<=", ">", ">=")
@@ -662,8 +795,10 @@ class Compiler:
         return f"({t} {op} {v} if ({t} := {a}).__class__ is ({v} := {b}).__class__ and {t}.__class__ in {fine} else {slow}({op!r}, {t}, {v}))"
 
     def e_field(self, e):
-        known = self.type(e[2])
+        known = self.type(e[2]) or (self.straight or self.bold) and self.simple(e[2]) and self.nearly(e[2])
         if known.__class__ is tuple and known[0] == "rec" and any(k == e[3] for k, _ in known[1]):
+            if self.type(e[2]) is None:
+                self.pending.append((self.expr(e[2]), repr(e[3])))
             if e[3] == "groups" and e[2][0] == "call" and target(e[2], self.unit)[0] == "match":
                 a = self.method("match", target(e[2], self.unit)[1])
                 if a and a.startswith("_found("):
@@ -678,17 +813,21 @@ class Compiler:
 
     def e_index(self, e):
         known = self.type(e[2])
+        row = "list" if known == "text" else known[0] if known.__class__ is tuple else None  # a text is indexed like a list
         if self.direct(e):
             a, i = self.expr(e[2]), self.expr(e[3])
             self.pending.append((a, i))
             return f"{a}[{i}]"
-        if known.__class__ is tuple and self.simple(e[2]) and self.simple(e[3]) and self.type(e[3]) in ("int", "text"):
+        if row and self.simple(e[2]) and self.simple(e[3]) and self.type(e[3]) in ("int", "text"):
             a, i = self.expr(e[2]), self.expr(e[3])
-            if known[0] == "list" and self.is_int(e[3]):
+            if row == "list" and self.is_int(e[3]):
                 return f"({a}[{i}] if -len({a}) <= {i} < len({a}) else _index({a}, {i}))"
-            if known[0] != "list":
+            if row != "list":
                 return f"({a}[{i}] if {i} in {a} else _index({a}, {i}))"
         t, a = self.temp(), self.expr(e[2])
+        if row == "list" and self.is_int(e[3]) and self.simple(e[3]):
+            i = self.expr(e[3])
+            return f"({t}[{i}] if -len({t} := {a}) <= {i} < len({t}) else _index({t}, {i}))"
         if e[3][0] == "lit" and e[3][2].__class__ is int:
             n = e[3][2]
             return f"({t}[{n}] if ({t} := {a}).__class__ is list and len({t}) > {n} else _index({t}, {n}))"
@@ -704,6 +843,13 @@ class Compiler:
         self.straight = saved
         return out
 
+    def guarded(self, build):
+        """The same for a part whose failure is caught, or which is a function of its own."""
+        saved, self.bold = self.bold, False
+        out = self.aside(build)
+        self.bold = saved
+        return out
+
     def with_params(self, params, build, known=None):
         """Build something in which the lambda's parameters are visible, then forget them again."""
         saved, types = (dict(self.where), dict(self.kinds)), self.facts and self.facts.types
@@ -711,7 +857,7 @@ class Compiler:
             self.where[p], self.kinds[p] = "v_" + p, base(known)
         if types is not None:
             self.facts.types = {**types, **dict.fromkeys(params, known)}
-        out = self.aside(build)
+        out = self.guarded(build)
         self.where, self.kinds = saved
         if types is not None:
             self.facts.types = types
@@ -745,11 +891,24 @@ class Compiler:
                 return f"{self.expr(args[0])}.{word}({', '.join(map(self.expr, args[1:]))})"
         if name == "slice" and first is not None and base(first) in ("text", "list") and all(map(self.is_int, args[1:])):
             return f"{self.expr(args[0])}[{self.expr(args[1])}:{self.expr(args[2]) if len(args) > 2 else ''}]"
+        if name in ("max", "min") and len(args) > 2 and set(types) <= {"int", "number"}:
+            return f"{name}({', '.join(map(self.expr, args))})"
+        if name in ("max", "min") and len(args) == 2 and set(types) <= {"int", "number"}:
+            a, b, sign = self.expr(args[0]), self.expr(args[1]), "<" if name == "max" else ">"
+            if not all(map(self.simple, args)):
+                t, v = self.temp(), self.temp()
+                return f"({v} if ({t} := {a}) {sign} ({v} := {b}) else {t})"
+            return f"({b} if {a} {sign} {b} else {a})"
+        if name == "split" and len(args) == 2 and first == "text" and args[1][0] == "lit" and args[1][2] == "":
+            return f"list({self.expr(args[0])})"
         if name in ("max", "min") and len(args) == 1 and item in ("int", "number", "text"):
             t = self.temp()
             return f"({name}({t}) if ({t} := {self.expr(args[0])}) else b_{name}({t}))"
         if name == "number" and first in ("int", "number"):
             return self.expr(args[0])
+        if name == "number" and first == "text" and len(args) == 1:
+            t = self.temp()
+            return f"(int({t}) if ({t} := {self.expr(args[0])}).isdecimal() and len({t}) < 99 else b_number({t}))"
         if name == "join" and item == "text" and args[1][0] == "lit" and types[1] == "text":
             return f"{args[1][2]!r}.join({self.expr(args[0])})"
         if name == "sum" and len(args) == 1 and item in ("int", "number") or name == "len" and (first == "text" or first.__class__ is tuple):
@@ -809,17 +968,27 @@ class Compiler:
                     inner = f"_truth({inner}, {name!r})"
                 return inner
             inner = self.with_params([p], build, before[1] if listed else item_kind(target(args[0], self.unit)[0]) if args[0][0] == "call" else None)
+            if name == "map" and listed and inner == f"v_{p}" and source[0] == "[" and source.endswith("]") and args[0][0] == "call":
+                return source  # `[x for x in xs if c]` is a filter already
             keys = f"[{inner} for v_{p} in {t}]"
+            if name not in ("any", "all", "sort") and not self.has_effect(body) and apart(self.unit, e[1], p, body):
+                keys = f"_many(lambda _some: [{inner} for v_{p} in _some], {t})"
+                shared = {"map": keys, "filter": f"_sift({t}, {keys})", "count_by": f"_count({keys})"}.get(name)
             loop = {"sum": f"{'sum' if numeric else '_sum'}({keys})", "count": f"sum({keys})", "group_by": f"_group({t}, {keys})", "sort": f"_sort({t}, lambda v_{p}: {inner})", "max_by": f"_ranked('max_by', max, {t}, {keys})", "min_by": f"_ranked('min_by', min, {t}, {keys})", "count_by": f"_count([{inner} for v_{p} in {t}])", "map": f"[{inner} for v_{p} in {t}]", "filter": f"[v_{p} for v_{p} in {t} if {inner}]"}.get(name, f"{name}({inner} for v_{p} in {t})")
+            if keys[0] == "_":
+                loop = shared or loop
             if listed:
-                once = loop.replace(f" in {t}", f" in {source}") if name in ("map", "filter", "any", "all", "sum", "count", "count_by") and ":=" not in source else None  # Python forbids `:=` there
+                once = loop.replace(f" in {t}", f" in {source}") if keys[0] == "[" and name in ("map", "filter", "any", "all", "sum", "count", "count_by") and ":=" not in source else None  # Python forbids `:=` there
                 return once or f"({loop} if ({t} := {source}) is not None else None)"
             return f"({loop} if ({t} := {source}).__class__ is list else _not_list({name!r}, {t}))"
         return f"b_{name}({', '.join(self.expr(a) for a in args)})"
 
     # -- running
     def load(self):
-        self.binary = compile("\n".join(self.code), FILE, "exec")
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # Python's advice on `none.n` is not about the program's own lines
+            self.binary = compile("\n".join(self.code), FILE, "exec")
         self.risky = {n: found for n, found in self.risky.items() if found}
         self.space["_risky"] = self.risky
         exec(self.binary, self.space)

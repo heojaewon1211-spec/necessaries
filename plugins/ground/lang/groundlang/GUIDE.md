@@ -79,7 +79,7 @@ let percent = args()[0] as number 0..100            # outside the limits the pro
 ```
 
 - State the kind of everything you read, in place or with a `shape` when it is long or used twice, with the limits of each number at both ends. Take the limits from the task, not from what is possible at all: the age of an employee is `int 14..80`, not `int 0..130`. A price is `number 0.01..`. `x as KIND` converts and checks, `let x: KIND = ...` only checks.
-- A text with a fixed form has it as its kind, and the whole text must fit: `lines(read("mails.txt")) as [text '\S+@\S+']`.
+- A text with a fixed form has it as its kind, and the whole text must fit: `lines(read("mails.txt")) as [text '\S+@\S+']`. Lines with values in them are read with a pattern behind the kind, one `( )` for each value, in order, over the whole line: `lines(out) as [{name: text, used: int 0..100} '(\S+) used (\d+)%']`, `lines(read("parcels.txt")) as [number 0.. '\S+ (\S+) kg']`.
 - Check a unit instead of dropping it: `match(line, '^(\S+) kg$').groups[0] as number 0..`.
 - State what must hold between the parts of one item with `where`, in place or in a shape: `read_json("trip.json") as {start: date, end: date} where start <= end`. It sees the parts and the pure built-ins.
 - `require` what must hold between items: parts that make up a whole (`sum(...) == 100`). `where` behind a `let` does the same: `let shares = read_json("shares.json") as {*: number 0..100} where sum(values(shares)) == 100`. When there is one row per something, say so: `[Row by item]`.

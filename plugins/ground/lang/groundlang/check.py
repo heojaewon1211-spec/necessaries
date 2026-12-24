@@ -129,7 +129,7 @@ class Function:
         self.params = [p[0] for p in self.specs]
         self.unit, self.code = unit, None
         self.native, self.calls = None, 0  # see hot.py
-        self.scan = None  # see facts.py
+        self.scan = self.own = None  # see facts.py
         self.arity = (sum(p[2] is None for p in self.specs), len(self.specs))
 
 
