@@ -6,22 +6,44 @@ to what is on the disk now, and what the program needs permission for, which is 
 GROUND_CACHE=off switches it off."""
 import gc
 import marshal
-import os
 import sys
 from zlib import crc32
 
 from . import __version__
+from .basic import Lazy
 
+try:
+    import posix as system  # what `os` is made of, without the time that `os` takes
+except ImportError:  # Windows
+    import os as system
+
+os = Lazy("os")
+WINDOWS = system.__name__ == "os"
 KEEP = 300  # programs
+
+
+def absolute(path):
+    """os.path.abspath, which is needed only for unusual paths."""
+    if WINDOWS or "//" in path or "/." in path or path[:1] == ".":
+        return os.path.abspath(path)
+    return path if path[:1] == "/" else f"{system.getcwd().rstrip('/')}/{path}"
+
+
+def setting(name):
+    """An environment variable."""
+    if WINDOWS:
+        return os.environ.get(name)
+    value = system.environ.get(name.encode())
+    return None if value is None else value.decode(sys.getfilesystemencoding(), "surrogateescape")
 
 
 def stamp():
     """Changes whenever Ground or Python does."""
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = absolute(__file__)[:-len("start.py")]
     out = [__version__, sys.version]
-    for name in ("basic", "syntax", "check", "compiler", "facts", "runtime", "builtin", "permit"):
+    for name in ("basic", "syntax", "check", "compiler", "facts", "runtime", "builtin", "permit", "doubt"):
         try:
-            s = os.stat(os.path.join(here, name + ".py"))
+            s = system.stat(f"{here}{name}.py")
             out.append((s.st_mtime_ns, s.st_size))
         except OSError:  # inside the stand-alone program
             pass
@@ -30,15 +52,15 @@ def stamp():
 
 def folder():
     """The cache folder, or None. Nobody else may be able to write there, because what it holds is run."""
-    if os.environ.get("GROUND_CACHE") == "off":
+    if setting("GROUND_CACHE") == "off":
         return None
-    base = os.environ.get("LOCALAPPDATA") if os.name == "nt" else os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    if not base or not os.path.isabs(base):
+    base = setting("LOCALAPPDATA") if WINDOWS else setting("XDG_CACHE_HOME") or f"{setting('HOME') or os.path.expanduser('~')}/.cache"
+    if not base or not (os.path.isabs(base) if WINDOWS else base[0] == "/"):
         return None
-    path = os.path.join(base, "ground")
+    path = f"{base}/ground"
     try:
-        s = os.stat(path)
-        if os.name != "nt" and (s.st_uid != os.getuid() or s.st_mode & 0o022):
+        s = system.stat(path)
+        if not WINDOWS and (s.st_uid != system.getuid() or s.st_mode & 0o022):
             return None
     except FileNotFoundError:
         try:
@@ -52,8 +74,8 @@ def folder():
 
 def slot(room, path):
     """Two copies of Ground, or two versions of Python, on one computer must not overwrite each other's work."""
-    name = os.fsencode("\0".join((path, __file__, sys.version)))
-    return os.path.join(room, f"{crc32(name):08x}{len(name)}.run")
+    name = "\0".join((path, __file__, sys.version)).encode("utf-8", "surrogateescape")
+    return f"{room}/{crc32(name):08x}{len(name)}.run"
 
 
 class Source:
@@ -154,7 +176,7 @@ def quickly(argv):
         at += 1
     if at >= len(argv) or not argv[at].endswith(".gnd"):
         return None
-    data = stored(os.path.abspath(argv[at]))
+    data = stored(absolute(argv[at]))
     if not data:
         return None
     from . import permit
@@ -167,9 +189,16 @@ def quickly(argv):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    from .builtin import ARGS
-    ARGS[:] = argv[at + 1:]
+    from . import builtin as B
+    B.ARGS[:] = argv[at + 1:]
     sys.setrecursionlimit(5000)
+    try:
+        return started(space, mains, lines)
+    finally:
+        B.say_doubts()
+
+
+def started(space, mains, lines):
     try:
         for name in mains:
             space[name]()
@@ -202,5 +231,5 @@ def entry():
     builtin = sys.modules.get("groundlang.builtin")
     if code.__class__ is int and 0 <= code < 256 and builtin and not builtin.FOREIGN:
         sys.stderr.flush()
-        os._exit(code)  # everything is written; taking the memory apart piece by piece would only cost time
+        system._exit(code)  # everything is written; taking the memory apart piece by piece would only cost time
     sys.exit(code)

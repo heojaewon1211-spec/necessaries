@@ -2,7 +2,7 @@
 It must stay small, because every start loads it; see start.py."""
 import _operator as operator  # `operator` itself loads more
 import sys
-from _collections import _count_elements
+from _collections import _count_elements, defaultdict
 from itertools import repeat
 
 from . import builtin as B
@@ -220,15 +220,13 @@ def groups(pattern, s):
 
 
 def group(xs, keys):
-    out = {}
-    for k, x in zip(keys, xs):
-        if k.__class__ not in B.KEYS:
+    if not set(map(type, keys)).issubset(B.KEYS):
+        for k in keys:
             B.a_key(k, "group_by")
-        if k in out:
-            out[k].append(x)
-        else:
-            out[k] = [x]
-    return out
+    out = defaultdict(list)
+    for k, x in zip(keys, xs):
+        out[k].append(x)
+    return dict(out)
 
 
 def fallback(a, b):

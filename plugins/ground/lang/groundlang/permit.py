@@ -3,11 +3,9 @@
 Writing files, running programs and calling Python need permission. Reading does not, unless
 --allow-read narrows it. The built-in functions ask here at the moment they act, so no
 way of writing a program gets around it; `needs` only predicts, to refuse before anything ran."""
-import os
-
 from .basic import Lazy, Problem
 
-shlex = Lazy("shlex")
+os, shlex = Lazy("os"), Lazy("shlex")
 
 KINDS = ("write", "run", "python", "net", "read")
 SAFE = ("math",)  # Python modules that can only compute

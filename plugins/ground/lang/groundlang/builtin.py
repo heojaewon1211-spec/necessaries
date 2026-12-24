@@ -1,12 +1,12 @@
 """Ground's built-in functions. PURE ones may be used anywhere; EFFECT ones only in `effect` functions."""
 import math
-import os
-import posixpath
 import sys
-import time
+from _operator import itemgetter
 
 from . import permit
 from .basic import Lazy, Problem
+
+os, posixpath = Lazy("os"), Lazy("posixpath")  # more than a quarter of the time that Python itself needs to start
 
 fnmatch, hashlib, json, re = map(Lazy, ("fnmatch", "hashlib", "json", "re"))
 PATTERNS = {}
@@ -174,9 +174,9 @@ pure("lf", 1, name="all")(lambda xs, f=lambda x: x: all(truth(f(x), "all") for x
 pure("t", name="escape")(lambda s: re.escape(s))
 pure("t", name="hash")(lambda s: hashlib.sha256(s.encode("utf-8", "surrogateescape")).hexdigest()[:16])
 pure("tt", name="glob_match")(lambda path, pattern: fnmatch.fnmatch(path, pattern))
-pure("t", name="basename")(posixpath.basename)
-pure("t", name="dirname")(posixpath.dirname)
-pure("tt", name="path_join")(posixpath.join)
+pure("t", name="basename")(lambda p: posixpath.basename(p))
+pure("t", name="dirname")(lambda p: posixpath.dirname(p))
+pure("tt", name="path_join")(lambda a, b: posixpath.join(a, b))
 pure("tt", name="relative")(lambda p, base: posixpath.relpath(p, base))
 pure("a", name="json_text")(lambda v: json.dumps(v, ensure_ascii=False))
 
@@ -626,10 +626,10 @@ def today():
     return datetime.date.today().isoformat()
 
 
-effect("", name="cwd")(os.getcwd)
+effect("", name="cwd")(lambda: os.getcwd())
 effect("", name="home")(lambda: os.path.expanduser("~"))
-effect("", name="now")(time.time)
-effect("t", name="absolute")(os.path.realpath)
+effect("", name="now")(lambda: __import__("time").time())
+effect("t", name="absolute")(lambda p: os.path.realpath(p))
 effect("", name="stdin")(lambda: sys.stdin.buffer.read().decode("utf-8", "replace"))
 
 
@@ -683,6 +683,43 @@ def python(name):
     raise Failure(f"python: there is no {name}")
 
 
+DOUBTS = {}  # place -> what a program did not say it expected, see doubt.py
+
+
+@pure("ntt", name="below\u00b7")
+def below(v, place, source):
+    if v < 0 and len(DOUBTS) < 5:
+        DOUBTS.setdefault(place, (source, f"two amounts leave {text(v)}, which is below zero", "say what must hold, `as {...} where b <= a`, or that it is fine, `let change: number = a - b`"))
+    return v
+
+
+@pure("ttt", name="empty\u00b7")
+def empty(v, place, source):
+    if not v.strip() and len(DOUBTS) < 5:
+        DOUBTS.setdefault(place, (source, "what was read is empty: it has not a single line", "when that is fine, write `?? []` behind it"))
+    return v
+
+
+@pure("l", name="pairs\u00b7")
+def pairs(xs):
+    """`{k: v for x in xs}`: a later one takes the place of an earlier one, as in Python."""
+    return {a_key(k, "a map"): v for k, v in xs}
+
+
+def say_doubts():
+    """After the program, on the error output, so that nothing that reads its output is disturbed."""
+    if DOUBTS:
+        sys.stdout.flush()
+        for place, (source, words, fix) in DOUBTS.items():
+            path, line = place.rsplit(":", 1)
+            try:
+                near = os.path.relpath(path)
+            except ValueError:  # another drive on Windows
+                near = path
+            print(f"{path if near.startswith('..') else near}:{line}: note: {words}\n    {line} | {source}\n    fix: {fix}", file=sys.stderr)
+        DOUBTS.clear()
+
+
 ARGS = []
 FOREIGN = []  # Python functions that were asked for
 effect("", name="args")(lambda: list(ARGS))
@@ -698,11 +735,11 @@ def push(xs, v):
 # What each built-in returns, where that is always the same kind.
 RESULT = {}
 for _kind, _names in {
-    "number": "days_between len count find sum abs round number seconds mtime size now",
-    "text": "add_days weekday csv_text fetch today text kind join trim lower upper replace repeat escape hash basename dirname path_join relative json_text match_replace read env cwd home absolute stdin",
+    "number": "below\u00b7 days_between len count find sum abs round number seconds mtime size now",
+    "text": "empty\u00b7 add_days weekday csv_text fetch today text kind join trim lower upper replace repeat escape hash basename dirname path_join relative json_text match_replace read env cwd home absolute stdin",
     "bool": "starts ends has any all glob_match exists is_file",
     "list": "csv_parse read_csv lines split keys values reverse map filter range match_all sort unique push read_jsonl files args",
-    "map": "group_by count_by key_by match run run_status",
+    "map": "group_by count_by key_by match run run_status pairs\u00b7",
 }.items():
     for _name in _names.split():
         RESULT[_name] = _kind
@@ -726,6 +763,8 @@ def allowed(v, spec):
         return False
     if spec.choices and v not in spec.choices:
         return False
+    if spec.form and spec.form[0] == "'":
+        return rx(spec.form[1:-1]).fullmatch(v) is not None
     return not (spec.form == "date" and not day(v) or spec.form == "time" and not re.fullmatch(CLOCK, v, re.ASCII))
 
 
@@ -742,7 +781,7 @@ def kind_text(spec, inside=False):
         out = " | ".join(json.dumps(c, ensure_ascii=False) for c in spec.choices)
     else:
         low, high = ("" if x is None else text(x) for x in (spec.low, spec.high))
-        out = (spec.form or spec.base) + (f" {low}..{high}" if low or high else "")
+        out = f"text {spec.form}" if spec.form and spec.form[0] == "'" else (spec.form or spec.base) + (f" {low}..{high}" if low or high else "")
     return out + ("?" if spec.optional else "")
 
 
@@ -980,9 +1019,8 @@ def from_json(name, spec, a):
         s = read(a) if name == "read_json" else a
         try:
             v = scan(s, None)
-            keys = s.count(":")
-            # Every `:` belongs to a key, and none of the keys is missing: so no key was there twice.
-            if v and s.count('":') == keys == sum(map(len, v)) == len(v) * len(spec.item.fields) and all(f.base in ("text", "number", "bool") for f in spec.item.fields.values()):
+            # As many keys as there are `:` in the whole text: so no key was there twice, or it would be missing here.
+            if v and s.count(":") == sum(map(len, v)) == len(v) * len(spec.item.fields) and all(f.base in ("text", "number", "bool") for f in spec.item.fields.values()):
                 return fresh(v, spec)
         except Exception:
             pass
@@ -999,7 +1037,7 @@ def fresh(v, spec):
             raise Unusual
         table = {}
         for name, part in item.fields.items():
-            cells = table[name] = [x[name] for x in v]
+            cells = table[name] = list(map(itemgetter(name), v))
             kinds = set(map(type, cells))
             if part.optional:
                 raise Unusual

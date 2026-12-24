@@ -241,6 +241,7 @@ class Parser:
         self.kinds = {}       # `var` names with a declared kind
         self.rules, self.ruled, self.keyed = [], [], []  # `where` and `by` in kinds
         self.key = None       # `by name` found inside the braces of an item
+        self.also_holds = None  # the `where` behind a `let`, on its way to become a `require`
         self.shapes, self.named = {}, []  # what `shape` lines define, and where shapes are used
 
     # -- helpers
@@ -315,6 +316,7 @@ class Parser:
             s = self.stmt(top=True)
             if s[0] != "skip":
                 body.append(s)
+            self.held(body)
             self.skip_nl()
         fns = {s[2]: s for s in body if s[0] == "fn"}
         for ex in self.loose:  # an example outside a function belongs to the function it calls
@@ -333,8 +335,14 @@ class Parser:
             s = self.stmt()
             if s[0] != "skip":
                 body.append(s)
+            self.held(body)
             self.skip_nl()
         return body
+
+    def held(self, body):
+        if self.also_holds:
+            body.append(self.also_holds)
+            self.also_holds = None
 
     def close(self, label, opened):
         line = self.need("end", f"to close `{label}`")[2]
@@ -381,6 +389,9 @@ class Parser:
             spec = self.kind() if self.take(":") else None
             self.need("=", f"after `{kind} {name}`")
             value = self.expr()
+            if self.t[self.p][:2] == ("name", "where"):  # what must hold for the value as a whole, in which it already has its name
+                self.next()
+                self.also_holds = ("require", line, self.expr(), ("lit", line, f"`{name}` breaks what stands after `where`"))
             self.eol()
             if spec:
                 value = ("check", line, value, spec, name)
@@ -555,6 +566,8 @@ class Parser:
         elif k == "name" and v in KINDS:
             base = {"int": "number", "date": "text", "time": "text"}.get(v, v)
             out = Kind(base, form=v if base != v else None)
+            if v == "text" and self.t[self.p][0] == "raw":  # text '\\d+ kg': the whole text has this form
+                out.form = f"'{self.next()[1]}'"
         elif k == "name" and v[:1].isupper() and v not in KIND_WORDS:
             out = Kind("any", name=v)  # filled in when the whole file is known
             self.named.append((out, line))
@@ -640,6 +653,39 @@ class Parser:
             return ("ifx", line, cond, a, self.expr())
         return a
 
+    def map_or_loop(self, line):
+        """`{a: 1}`, or Python's `{k: v for x in xs if c}`, in which k is worked out for each x."""
+        deep, i = 0, self.p
+        while True:
+            k, v = self.t[i][:2]
+            if k == "eof" or deep == 0 and (k, v) in (("op", ","), ("op", "}")):
+                return ("map", line, self.items("}", self.pair))
+            if deep == 0 and (k, v) == ("kw", "for"):
+                break
+            deep += (v in ("(", "[", "{")) - (v in (")", "]", "}")) if k == "op" else 0
+            i += 1
+        self.skip_nl()
+        key = self.pipe()
+        self.need(":", "after a map key", "for the different values write `unique(list)`")
+        name, seq, one = self.loop(line, self.expr(), "}")
+        return ("call", line, ("name", line, "pairs\u00b7"), [("call", line, ("name", line, "map"), [seq, ("lambda", line, [name], ("list", line, [key, one]))])])
+
+    def loop(self, line, one, closer):
+        """`for x in xs if c` behind the first part of a list or map."""
+        self.skip_nl()
+        self.need("for", "in a list or map that is made by a loop")
+        k, name, at = self.next()
+        if k != "name" or not self.at("in"):
+            raise Problem("syntax", f"`{'[' if closer == ']' else '{'}... for x in list{closer}` takes one name", at, "use a `for` statement for more than one")
+        self.next()
+        seq = self.pipe()
+        self.skip_nl()
+        if self.take("if") or self.t[self.p][:2] == ("name", "where") and self.next():
+            seq = ("call", line, ("name", line, "filter"), [seq, ("lambda", line, [name], self.pipe())])
+            self.skip_nl()
+        self.need(closer, "to close the list")
+        return name, seq, one
+
     def list_or_loop(self, line):
         """`[a, b]`, or Python's `[f(x) for x in xs if c]`, which is `map` and `filter`."""
         self.skip_nl()
@@ -647,17 +693,8 @@ class Parser:
         if not self.at("]"):
             one = self.expr()
             self.skip_nl()
-            if self.take("for"):
-                k, name, at = self.next()
-                if k != "name" or not self.at("in"):
-                    raise Problem("syntax", "`[... for x in list]` takes one name", at, "use a `for` statement for more than one")
-                self.next()
-                seq = self.pipe()
-                self.skip_nl()
-                if self.take("if") or self.t[self.p][:2] == ("name", "where") and self.next():
-                    seq = ("call", line, ("name", line, "filter"), [seq, ("lambda", line, [name], self.pipe())])
-                    self.skip_nl()
-                self.need("]", "to close the list")
+            if self.at("for"):
+                name, seq, one = self.loop(line, one, "]")
                 return ("call", line, ("name", line, "map"), [seq, ("lambda", line, [name], one)])
         self.p = start
         return ("list", line, self.items("]", self.expr))
@@ -755,6 +792,8 @@ class Parser:
                 k, v, _ = self.next()
                 if k not in ("name", "kw"):
                     raise Problem("syntax", "expected a field name after `.`", line)
+                if self.at("("):  # Python's names for the same thing
+                    v = {"startswith": "starts", "endswith": "ends"}.get(v, "trim" if v == "strip" and self.t[self.p + 1][:2] == ("op", ")") else v)
                 e = ("field", line, e, v)
             else:
                 return e
@@ -778,8 +817,6 @@ class Parser:
         if last and self.take(last):  # `[{name: text by name}]` for `[{name: text} by name]`
             self.key = self.name("after `by`")
             self.skip_nl()
-        if closer == "}" and self.at("for"):
-            raise Problem("syntax", "`{... for ...}` does not exist", self.t[self.p][2], "for different values write `unique(list)`, for a map `key_by(list, x -> key)`, `count_by` or `group_by`")
         self.need(closer, "to close the list")
         return out
 
@@ -829,7 +866,7 @@ class Parser:
         if k == "op" and v == "[":
             return self.list_or_loop(line)
         if k == "op" and v == "{":
-            return ("map", line, self.items("}", self.pair))
+            return self.map_or_loop(line)
         self.p -= 1
         if v == "*" and self.t[self.p - 1][:2] == ("op", "*"):
             raise Problem("syntax", "there is no `**`", line, 'write `x * x`, or `python("math.pow")(x, n)`')

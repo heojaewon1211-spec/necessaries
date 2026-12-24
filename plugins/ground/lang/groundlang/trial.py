@@ -5,7 +5,7 @@ import itertools
 import random
 import time
 
-from .builtin import Failure, kind, text
+from .builtin import Failure, allowed, kind, text
 from .check import OWN, returns
 from .machine import strip
 from .syntax import Kind, Problem
@@ -35,6 +35,11 @@ def value(spec, seen, r, depth=0):
         return r.choice(spec.choices)
     if spec is not None and spec.form == "date":
         return r.choice(["2024-02-29", "2026-12-31", "1999-01-01"] + [x for x in seen if isinstance(x, str)])
+    if spec is not None and spec.form and spec.form[0] == "'":
+        fits = [x for x in seen if isinstance(x, str) and allowed(x, spec)]
+        if not fits:
+            raise LookupError
+        return r.choice(fits)
     if spec is not None and spec.form == "time":
         return r.choice(["00:00", "23:59", "09:05"] + [x for x in seen if isinstance(x, str)])
     if spec is None or spec.base in ("any", "map", "function") or spec.base == "list" and not spec.item:

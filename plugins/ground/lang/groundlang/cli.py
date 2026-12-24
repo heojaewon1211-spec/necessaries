@@ -116,6 +116,7 @@ def execute(unit, strict=False, reference=False, found=None):
         sys.stdout.flush()
         print(report(e), file=sys.stderr)
         code = 1
+    B.say_doubts()
     if machine and machine.rested:
         print("\nThis output rests on guesses:")
         for (place, value, reason), n in machine.rested.items():
@@ -314,6 +315,9 @@ def prepare(path, src=None):
     found = problems()
     if found:
         raise Stop(found)
+    from .doubt import mark
+    for u in family(unit):
+        mark(u)
     return unit
 
 
