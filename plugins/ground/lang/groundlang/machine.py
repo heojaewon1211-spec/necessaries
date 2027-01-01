@@ -117,6 +117,7 @@ class Machine:
     def __init__(self, strict=False, main=None):
         """`main`, when given, is the program whose guess-free parts may run as compiled Python."""
         self.strict, self.heat = strict, hot.Heat(main) if main else None
+        B.ALONE = True
         self.pc = NO_WHY   # reasons governing the branch being run
         # When a guess decides whether a jump happens, everything after it depends on the guess too:
         self.after_return, self.after_break = NO_WHY, NO_WHY  # up to the end of the function, or of the loop

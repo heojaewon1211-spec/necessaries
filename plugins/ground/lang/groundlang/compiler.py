@@ -76,9 +76,9 @@ class Compiler:
         if examples:
             for u in self.units:
                 for f in u.own:
-                    for line, want_call, want in f.examples:
-                        self.tests.append((u, f, line, want is not None))
-                        self.example(u, line, want_call, want)
+                    for line, call, want, shown, given in f.examples:
+                        self.tests.append((u, f, line, want is not None, shown is not None, given is not None))
+                        self.example(u, line, call, want, shown, given)
         self.write_rules()
 
     def outside(self, u):
@@ -255,12 +255,14 @@ class Compiler:
                 return True
         return False
 
-    def example(self, u, line, want_call, want):
+    def example(self, u, line, call, want, shown, given):
         n = len(self.tests)
         self.mixed = set()
-        for which, e in (("got", want_call), ("want", want)):
+        for which, e in (("got", call), ("want", want), ("shown", shown), ("given", given)):
+            if e is None:
+                continue
             self.begin(u, None, line, f"def {which}{n}():")
-            self.emit(line, f"return {self.expr(e) if e else None}")
+            self.emit(line, f"return {self.expr(e)}")
 
     # -- statements
     def block(self, body):

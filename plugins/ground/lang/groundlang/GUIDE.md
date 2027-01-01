@@ -119,6 +119,10 @@ Pure
 - Dates: `add_days(date, n) days_between(from, to)` (fails when they are the wrong way round), `weekday(date)`, `seconds("09:30")` since midnight or `seconds("2026-12-31T09:30:00")` since 1970, and the effect `today()`
 
 Effect. Writing files, running programs, using the network and calling Python (except `math`) need permission from the command line: `ground run --allow-write=out --allow-run=git --allow-net=example.com --allow-python=statistics FILE`. `ground needs FILE` lists what a program would use, what it guesses, and the options for it. Do not add a permission the user has not agreed to. A refusal is not a failure: `??` and `try` do not catch it.
+
+Examples of `effect` functions run in a made-up world, never on real files: `example report("s.csv") shows "free: 2" with {"s.csv": "row,state\n1,free\n2,free"}`. `is` looks at the result, `shows` at what was printed, `fails` expects a failure. Behind `with`: `"name": "text"` is a file (a list or map becomes JSON), `"$ git status": "clean"` what a command prints, `"$ git push": {code: 1, err: "why"}` one that fails, `"https://example.com/a": "text"` an address, `"$TOKEN": "x"` an environment variable, and `today: "2026-05-01"`, `now: 0`, `stdin: "text"`, `args: ["a"]`. What is not named is not there.
+
+`together(urls, u -> fetch(u))` is `map` that waits for all at the same time, for commands and addresses. Plain computing is shared between processors without it.
 - Files: `read(path) read_json(path) read_csv(path, sep) write(path, text) exists is_file files(glob) read_jsonl mtime size absolute`
 - System: `run(["git", "status"], dir)` gives `{out, err}`, uses no shell, and fails when the program does. `run_status(...)` gives `{code, out, err}` and does not stop, so use it only to decide by `code`. `env(name) args() stdin() cwd() home() now() exit(code)`
 - Network: `fetch(url)` gives the text and fails on an error answer. `fetch(url, {method: "POST", body: {a: 1}, headers: {}})`

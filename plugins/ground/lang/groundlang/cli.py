@@ -132,44 +132,59 @@ def run_examples(units, main):
     """Run every example through the engine that would run the program."""
     failed, passed = [], 0
 
-    def judge(u, f, line, wants_value, got, want):
+    def judge(u, f, line, got, want, shown, given):
         nonlocal passed
+        printed = None
         try:
-            g = got()
+            if f.effect:
+                from .world import inside
+                with inside(given() if given else {}) as out:
+                    g = got()
+                printed = out.getvalue()
+            else:
+                g = got()
         except Exception as e:
-            if isinstance(e, Failure) and not wants_value:
+            if isinstance(e, Failure) and not want and not shown:
                 passed += 1
                 return
             e = compiled.explain(e) if compiled else e if isinstance(e, Problem) else Problem("type", str(e))
             inner = f" (line {e.line})" if e.line and e.line != line else ""
             failed.append(Problem("example", f"{'failed' if isinstance(e, Failure) else 'error'}: {e.message}{inner}", line, e.fix, u))
             return
-        if not wants_value:
+        if not want and not shown:
             failed.append(Problem("example", f"expected `{f.name}` to fail, got {text(g)}", line, None, u))
             return
-        w = want()
-        if kind(g) == kind(w) and g == w:
-            passed += 1
-        else:
-            failed.append(Problem("example", f"got {text(g)}, expected {text(w)}", line, None, u))
+        if want:
+            w = want()
+            if kind(g) != kind(w) or g != w:
+                failed.append(Problem("example", f"got {text(g)}, expected {text(w)}", line, None, u))
+                return
+        if shown:
+            w = text(shown())
+            if printed.strip() != w.strip():
+                failed.append(Problem("example", f"it showed {B.sample(printed.strip())}, expected {B.sample(w.strip())}", line, None, u))
+                return
+        passed += 1
 
     compiled = None
     if any(uses_guess(u.body) for u in units):
         sys.setrecursionlimit(20000)
         machine = Machine(main=main)
         constants(units, machine)
+
+        def later(e, u):
+            return e and (lambda: strip(machine.expr(e, u)(dict(u.globals)))[0])
         for u in units:
             for f in u.own:
-                for line, call, want in f.examples:
-                    judge(u, f, line, want is not None, lambda: strip(machine.expr(call, u)(dict(u.globals)))[0],
-                          lambda: strip(machine.expr(want, u)(dict(u.globals)))[0])
+                for line, *parts in f.examples:
+                    judge(u, f, line, *(later(e, u) for e in parts))
     else:
         sys.setrecursionlimit(5000)
         compiled = Compiler(main, examples=True)
         compiled.load()
         compiled.run()
-        for n, (u, f, line, wants_value) in enumerate(compiled.tests, 1):
-            judge(u, f, line, wants_value, compiled.space[f"got{n}"], compiled.space[f"want{n}"])
+        for n, (u, f, line, *has) in enumerate(compiled.tests, 1):
+            judge(u, f, line, compiled.space[f"got{n}"], *(compiled.space[f"{w}{n}"] if h else None for w, h in zip(("want", "shown", "given"), has)))
     return passed, failed
 
 
@@ -227,7 +242,7 @@ def weak_examples(units):
     constants(units, machine)
 
     def holds(u, f):
-        for line, call, want in f.examples:
+        for line, call, want, _, _ in f.examples:
             try:
                 got = strip(machine.expr(call, u)(dict(u.globals)))[0]
                 if want is None:
@@ -244,7 +259,7 @@ def weak_examples(units):
     for u in units:
         for f in u.own:
             original = f.body
-            if not f.examples or not holds(u, f):
+            if f.effect or not f.examples or not holds(u, f):
                 continue
             for line, what, body in variants(original):
                 tried += 1

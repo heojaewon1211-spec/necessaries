@@ -79,6 +79,8 @@ def wants(name, spec, args):
 
 
 PURE, EFFECT = {}, {}
+ALONE = False  # the interpreter keeps one state for everything, so `together` takes turns there
+WORLD = None  # while an example of an `effect` function runs: what there is, see world.py
 
 
 def define(table, spec, optional=0, name=None):
@@ -513,6 +515,8 @@ def fetch(url, options=None):
             permit.ask_net(new)  # an allowed address must not lead to one that is not
             return super().redirect_request(req, fp, code, msg, headers, new)
 
+    if WORLD:
+        return WORLD.fetch(url)
     permit.ask_net(url)
     headers, body = {str(k): text(v) for k, v in o["headers"].items()}, o["body"]
     if body is not None:
@@ -552,6 +556,8 @@ def run_status(cmd, cwd=None):
     """What the program printed and its exit code, whatever that is."""
     if not cmd or any(kind(c) != "text" for c in cmd):
         raise bug("the command must be a list of texts", 'write `run(["git", "status"])`')
+    if WORLD:
+        return WORLD.run(cmd)
     permit.ask_run(cmd)
     import subprocess
     try:
@@ -571,11 +577,28 @@ def run(cmd, cwd=None):
     return {"out": r["out"], "err": r["err"]}
 
 
+@effect("lf")
+def together(xs, f):
+    """Like `map`, but waits for all the commands, files and addresses at the same time. Every one has ended when it returns or fails."""
+    if ALONE or len(xs) < 2:
+        return [f(x) for x in xs]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(len(xs), 16)) as pool:
+        work = [pool.submit(f, x) for x in xs]
+        try:
+            return [w.result() for w in work]  # the first failure in the order of the list
+        except BaseException:
+            for w in work:
+                w.cancel()  # those that have not begun never do
+            raise
+
+
 @effect("t")
 def env(name):
-    if name not in os.environ:
+    there = WORLD.env if WORLD else os.environ
+    if name not in there:
         raise Failure(f"env: {name} is not set")
-    return os.environ[name]
+    return there[name]
 
 
 @effect("t")
@@ -622,15 +645,17 @@ def files(pattern):
 
 @effect("")
 def today():
+    if WORLD:
+        return WORLD.word("today")
     import datetime
     return datetime.date.today().isoformat()
 
 
 effect("", name="cwd")(lambda: os.getcwd())
-effect("", name="home")(lambda: os.path.expanduser("~"))
-effect("", name="now")(lambda: __import__("time").time())
+effect("", name="home")(lambda: os.getcwd() if WORLD else os.path.expanduser("~"))
+effect("", name="now")(lambda: WORLD.word("now") if WORLD else __import__("time").time())
 effect("t", name="absolute")(lambda p: os.path.realpath(p))
-effect("", name="stdin")(lambda: sys.stdin.buffer.read().decode("utf-8", "replace"))
+effect("", name="stdin")(lambda: WORLD.word("stdin") if WORLD else sys.stdin.buffer.read().decode("utf-8", "replace"))
 
 
 def from_python(v, name):
@@ -722,7 +747,7 @@ def say_doubts():
 
 ARGS = []
 FOREIGN = []  # Python functions that were asked for
-effect("", name="args")(lambda: list(ARGS))
+effect("", name="args")(lambda: list(WORLD.word("args")) if WORLD else list(ARGS))
 
 
 @pure("la")
@@ -738,7 +763,7 @@ for _kind, _names in {
     "number": "below\u00b7 days_between len count find sum abs round number seconds mtime size now",
     "text": "empty\u00b7 add_days weekday csv_text fetch today text kind join trim lower upper replace repeat escape hash basename dirname path_join relative json_text match_replace read env cwd home absolute stdin",
     "bool": "starts ends has any all glob_match exists is_file",
-    "list": "csv_parse read_csv lines split keys values reverse map filter range match_all sort unique push read_jsonl files args",
+    "list": "csv_parse read_csv lines split keys values reverse map filter range match_all sort unique push read_jsonl files args together",
     "map": "group_by count_by key_by match run run_status pairs\u00b7",
 }.items():
     for _name in _names.split():

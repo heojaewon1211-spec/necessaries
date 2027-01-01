@@ -82,12 +82,52 @@ def whole(specs):
     return itertools.product(*(range(int(-(-s.low // 1)), int(s.high) + 1) for s in specs)) if 0 < size <= ALL else None
 
 
+def smaller(v, spec=None):
+    """Simpler values of the same kind, the simplest first. Those outside the limits are refused when they are tried."""
+    if v.__class__ is bool:
+        return [False] if v else []
+    if isinstance(v, (int, float)):
+        low = spec.low if spec is not None and spec.low is not None else 0
+        gap = int(v - low)
+        near = [low, 0, 1, *(v - int(gap / 2 ** n) for n in range(1, abs(gap).bit_length() + 1)), int(v)]  # half the way, a quarter, down to one step
+        return [x for i, x in enumerate(near) if (abs(x - low), x < 0, x != int(x)) < (abs(v - low), v < 0, v != int(v)) and x not in near[:i]]
+    if isinstance(v, str):
+        return list(dict.fromkeys(["", v[:len(v) // 2], v[len(v) // 2:], *(v[:i] + v[i + 1:] for i in range(min(len(v), 20)))])) if v else []
+    if isinstance(v, list):
+        item = spec.item if spec is not None else None
+        return [[], v[:len(v) // 2], v[len(v) // 2:]][:3 if len(v) > 1 else len(v)] + [v[:i] + v[i + 1:] for i in range(min(len(v), 20))] + [v[:i] + [x] + v[i + 1:] for i in range(min(len(v), 20)) for x in smaller(v[i], item)]
+    if isinstance(v, dict):
+        fields = (spec.fields if spec is not None else None) or {}
+        return [{**v, k: x} for k in v for x in smaller(v[k], fields.get(k))]
+    return []
+
+
+def shrink(args, specs, broken):
+    """Make a failing input as small as it gets: try simpler ones as long as they fail too."""
+    until, going = time.monotonic() + 0.5, True
+    found = broken(args)
+    while going:
+        going = False
+        for i, v in enumerate(args):
+            for x in smaller(v, specs[i]):
+                if time.monotonic() > until:
+                    return args, found
+                new = args[:i] + [x] + args[i + 1:]
+                p = broken(new)
+                if p:
+                    args, found, going = new, p, True
+                    break
+            if going:
+                break
+    return args, found
+
+
 def attack(f, unit, machine):
     """(tries, inputs refused, complete?, Problem or None); None when the function promises nothing or cannot be tried."""
     if f.effect or not f.specs or not any(len(s) > 3 for s in returns(f.body)):
         return None
     seen = [[] for _ in f.specs]
-    for _, call, _ in f.examples:
+    for _, call, *_ in f.examples:
         if call[0] == "call" and call[2][0] == "name" and call[2][2] == f.name:
             for i, a in enumerate(call[3][:len(seen)]):
                 try:
@@ -102,19 +142,33 @@ def attack(f, unit, machine):
         for _ in range(TRIES):
             yield [value(s, v, r) for s, v in zip(specs, seen)]
     tried = refused = 0
+
+    def breaks(args):
+        """The problem that these arguments cause, if it is one that counts."""
+        try:
+            machine.call(f, copy.deepcopy(list(args)))
+        except Failure:
+            raise
+        except Problem as p:
+            if p.code == "ensures" or p.code != "limit" and all(map(exact, specs)):
+                return p
+        return None
+
+    def again(args):
+        try:
+            return breaks(args)
+        except Failure:
+            return None
     worst, until = None, time.monotonic() + SECONDS
     try:
         for args in every or some():
             tried += 1
             try:
-                machine.call(f, copy.deepcopy(list(args)))
+                p = breaks(args)
+                if p and (worst is None or len(repr(args)) < len(repr(worst[0]))):
+                    worst = list(args), p
             except Failure:
                 refused += 1
-            except Problem as p:
-                if p.code == "ensures" or p.code != "limit" and all(map(exact, specs)):
-                    shown = ", ".join(text(a) if not isinstance(a, str) else '"' + a.replace("\n", "\\n") + '"' for a in args)
-                    if worst is None or len(shown) < len(worst[0]):
-                        worst = shown, p
             if time.monotonic() > until:
                 every = None
                 break
@@ -122,6 +176,8 @@ def attack(f, unit, machine):
         return None
     if worst:
         name = f.name.replace(OWN, "")
-        p = worst[1]
-        return tried, refused, False, Problem(p.code, f"`{name}({worst[0]})`: {p.message}", p.line or f.line, p.fix, p.file or unit)
+        args, p = shrink(worst[0], specs, again)
+        p = p or worst[1]
+        shown = ", ".join(text(a) if not isinstance(a, str) else '"' + a.replace("\n", "\\n") + '"' for a in args)
+        return tried, refused, False, Problem(p.code, f"`{name}({shown})`: {p.message}", p.line or f.line, p.fix, p.file or unit)
     return tried, refused, every is not None, None

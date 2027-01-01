@@ -64,11 +64,12 @@ for _ours, _theirs in {
     "key_by(list, x -> key)": "keyBy index_by",
     "max_by(list, x -> key)": "maxBy argmax",
     "min_by(list, x -> key)": "minBy argmin",
+    "together(list, x -> fetch(x))": "gather par_map parallel concurrent async await Promise",
     "fetch(url)": "urlopen curl http_get request requests",
     "today()": "date_today",
     "days_between(from, to)": "date_diff datediff days_until",
     "add_days(date, n)": "timedelta",
-    "json_text(x)": "dumps stringify",
+    "json_text(x)": "dumps stringify to_json json_dumps json_encode",
 }.items():
     for _word in _theirs.split():
         FOREIGN[_word] = _ours
@@ -469,12 +470,19 @@ class Parser:
             if self.examples is None and not top:
                 raise Problem("syntax", "`example` belongs inside a function", line)
             call = self.expr()
-            want = None
+            want = shown = given = None
             if not self.take("fails"):
-                self.need("is", "in an example", "write `example f(1) is 2` or `example f(1) fails`")
-                want = self.expr()
+                if self.t[self.p][:2] != ("name", "shows"):
+                    self.need("is", "in an example", "write `example f(1) is 2`, `example f(1) fails` or, for what an `effect` function prints, `example f(1) shows \"2\"`")
+                    want = self.expr()
+                if self.t[self.p][:2] == ("name", "shows"):
+                    self.next()
+                    shown = self.expr()
+            if self.t[self.p][:2] == ("name", "with"):
+                self.next()
+                given = self.expr()
             self.eol()
-            (self.loose if self.examples is None else self.examples).append((line, call, want))
+            (self.loose if self.examples is None else self.examples).append((line, call, want, shown, given))
             return ("skip", line)
         if self.t[self.p][:2] == ("name", "shape") and self.t[self.p + 1][0] == "name":
             self.next()

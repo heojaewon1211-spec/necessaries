@@ -325,7 +325,7 @@ def separate(body):
         mine = top | params | (declared(s[6], set()) & names)
         if mine:
             specs = [(p + OWN if p in params else p, k, d and apart(d, mine)) for p, k, d in s[3]]
-            s = s[:3] + (specs, s[4], [(n, apart(a, top), b and apart(b, top)) for n, a, b in s[5]], apart(s[6], mine), s[7])
+            s = s[:3] + (specs, s[4], [(n, *(e and apart(e, top) for e in parts)) for n, *parts in s[5]], apart(s[6], mine), s[7])
         out.append(s)
     return out
 
@@ -379,13 +379,13 @@ class Checker:
                     if spec and got and got != spec.base and spec.base != "any" and not (got == "none" and spec.optional):
                         self.u.note(f.line, "kind", f"the default of `{p}` is {got}, not {B.kind_text(spec)}")
                 self.declare(p, False, f.line, spec.known() if spec else None, spec)
-            for line, call, want in f.examples:
-                if f.effect:
-                    self.u.note(line, "example", f"`{f.name}` is an `effect` function, and examples are only for pure ones", "move the logic to a pure function and give that one the example")
+            for line, call, want, shown, given in f.examples:
+                if not f.effect and (shown or given):
+                    self.u.note(line, "example", f"`{f.name}` is pure: it shows nothing and reads nothing", "leave out `shows` and `with`, or mark the function `effect`")
                 saved, self.scopes = self.scopes, self.scopes[:1]
-                self.expr(call)
-                if want:
-                    self.expr(want)
+                for e in (call, want, shown, given):
+                    if e:
+                        self.expr(e)
                 self.scopes = saved
             if "result" in f.params and any(len(r) > 3 for r in returns(f.body)):
                 self.u.note(f.line, "shadow", "in `ensures`, `result` means what the function gives back", "give the parameter another name")
