@@ -41,7 +41,7 @@ def stamp():
     """Changes whenever Ground or Python does."""
     here = absolute(__file__)[:-len("start.py")]
     out = [__version__, sys.version]
-    for name in ("basic", "syntax", "check", "compiler", "facts", "runtime", "builtin", "permit", "doubt"):
+    for name in ("basic", "syntax", "check", "compiler", "facts", "runtime", "builtin", "permit", "doubt", "native", "fast"):
         try:
             s = system.stat(f"{here}{name}.py")
             out.append((s.st_mtime_ns, s.st_size))
@@ -89,8 +89,23 @@ class Source:
         return self.src.splitlines()
 
 
-def keep(units, compiled, found):
-    """Store a translated program. `found` is what permit.needs says about it."""
+def machinery():
+    """(where Blood is, where its libraries go). Blood only makes things faster, see native.py. GROUND_BLOOD names it; "off" means to do without."""
+    given, room = setting("GROUND_BLOOD"), folder()
+    if WINDOWS or given == "off":
+        return None, room
+    for place in [absolute(given)] if given else [f"{p}/blood" for p in (setting("PATH") or "").split(":") if p[:1] == "/"]:
+        try:
+            s = system.stat(place)
+            if s.st_mode & 0o111 and s.st_mode & 0o170000 == 0o100000:
+                return place, room
+        except OSError:
+            pass
+    return None, room
+
+
+def keep(units, compiled, found, fast=False):
+    """Store a translated program. `found` is what permit.needs says about it, `fast` what fast.Parts needs, or whether there was Blood."""
     room = folder()
     if not room:
         return
@@ -111,8 +126,8 @@ def keep(units, compiled, found):
         lines = [(units.index(u), line) for u, line in compiled.lines]
         data = marshal.dumps((stamp(), [(u.path, u.src) for u in units], (compiled.binary, compiled.risky), lines, consts, kinds, rules,
                               [(f"f{f.unit.id}_{f.name}", f.arity) for f in compiled.built], [f"main{u.id}" for u in compiled.units],
-                              [(kind, value, units.index(u), line) for kind, value, u, line in found]))
-        old = sorted((f for f in os.scandir(room) if f.name.endswith(".run")), key=lambda f: f.stat().st_mtime)
+                              [(kind, value, units.index(u), line) for kind, value, u, line in found], fast))
+        old = sorted((f for f in os.scandir(room) if f.name.endswith((".run", ".so", ".no"))), key=lambda f: f.stat().st_mtime)
         for f in old[:max(0, len(old) - KEEP)]:
             os.unlink(f.path)
         temporary = os.path.join(room, f"{os.getpid()}.new")
@@ -146,7 +161,7 @@ def wake(data):
     from .runtime import RUNTIME, Pattern, give_rule
     from .basic import Kind
     from . import builtin as B
-    _, files, binary, lines, consts, kinds, rules, arities, mains, found = data
+    _, files, binary, lines, consts, kinds, rules, arities, mains, found, _ = data
     units = [Source(*f) for f in files]
     made = [Kind(k[0], k[1], None, *k[3:7], None, k[8]) for k in kinds]
     ruled = [[line, None, None, said] for line, said, _, _ in rules]
@@ -183,6 +198,15 @@ def quickly(argv):
     permit.reset()
     if not all(permit.allow(a) for a in argv[argv[0] == "run":at]):
         return None
+    parts = None
+    if data[-1] is False and machinery()[0]:
+        return None  # Blood was installed since then
+    if data[-1].__class__ is tuple:
+        tool, room = machinery()
+        if not tool:
+            return None
+        from .fast import Parts
+        parts = Parts(tool, room, *data[-1])
     space, mains, lines, found = wake(data)
     if found and permit.refused(None, found):
         return None  # cli.py words the refusal
@@ -192,9 +216,13 @@ def quickly(argv):
     from . import builtin as B
     B.ARGS[:] = argv[at + 1:]
     sys.setrecursionlimit(5000)
+    if parts:
+        parts.place(space)
     try:
         return started(space, mains, lines)
     finally:
+        if parts:
+            parts.end()
         B.say_doubts()
 
 

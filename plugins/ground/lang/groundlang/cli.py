@@ -22,6 +22,7 @@ HELP = """Ground {v}, a language for code written by an AI
   ground fmt FILE...         fix indentation          --check   only report, change nothing
   ground -c 'CODE'           run a piece of code
   ground python FILE         show the program as Python    ground python FILE OUT.py   a file that runs with Python alone
+  ground build FILE [OUT]    a small program of machine code that needs neither Ground nor Python (numbers and lists only; uses Blood)
   ground needs FILE          list the files, programs and Python functions it would use
   ground learn               small exercises for beginners
   ground repl                try things line by line
@@ -94,12 +95,25 @@ def execute(unit, strict=False, reference=False, found=None):
             interpret(unit, machine)
         else:
             sys.setrecursionlimit(5000)
-            compiled = Compiler(unit)
+            from .start import keep, machinery
+            parts = None
+            tool, room = machinery() if found is not None else (None, None)
+            if tool and room:
+                from .native import Native
+                compiled = Native(unit)
+                parts = compiled.parted(tool, room)
+            else:
+                compiled = Compiler(unit)
             compiled.load()
             if found is not None:
-                from .start import keep
-                keep(family(unit), compiled, found)
-            compiled.run()
+                keep(family(unit), compiled, found, parts and (parts.name, parts.source, parts.pieces) or bool(tool))
+            if parts:
+                parts.place(compiled.space)
+            try:
+                compiled.run()
+            finally:
+                if parts:
+                    parts.end()
     except SystemExit as e:
         code = e.code or 0
     except KeyboardInterrupt:
@@ -485,6 +499,23 @@ def learn():
     return 0
 
 
+def build(path, out):
+    """A program of machine code, by way of Blood."""
+    from .native import standalone
+    from .start import machinery
+    unit, tool = prepare(path), machinery()[0]
+    if not tool:
+        raise Stop([Problem("build", "this needs Blood, which is not here", None, "get it from https://github.com/anomalyco/blood and put it on the PATH, or name it: GROUND_BLOOD=/path/to/blood; `ground python FILE OUT.py` needs nothing")])
+    sys.setrecursionlimit(5000)
+    if os.path.isdir(out):
+        raise Stop([Problem("build", f"{out} is a folder", None, f"name the file: ground build {path} OUT")])
+    done, said = standalone(unit, tool, out)
+    if not done:
+        raise Stop([Problem("build", f"this program cannot become machine code, because of: {said}", None, "only numbers, true/false, lists of them and `show` can; `ground python FILE OUT.py` takes every program")])
+    print(f"{out}: {said // 1000} KB")
+    return 0
+
+
 def options(argv, known):
     """Split leading options from the rest."""
     chosen = set()
@@ -540,7 +571,7 @@ def main(argv=None):
         if verb.endswith(".gnd"):  # `ground file.gnd` means run
             argv.insert(0, verb)
             verb = "run"
-        flags = {"run": ["--allow-", "--strict", "--json", "--reference"], "check": ["--json"], "test": ["--allow-", "--strong", "--json"], "needs": ["--json"], "python": [], "fmt": ["--check"]}
+        flags = {"run": ["--allow-", "--strict", "--json", "--reference"], "check": ["--json"], "test": ["--allow-", "--strong", "--json"], "needs": ["--json"], "python": [], "build": [], "fmt": ["--check"]}
         if verb not in flags:
             raise Stop([Problem("option", f"unknown command {verb}", None, "see `ground help`")])
         argv[:0] = early
@@ -557,6 +588,8 @@ def main(argv=None):
             from .python import show, write
             unit = prepare(argv[0])
             return write(unit, argv[1]) if len(argv) > 1 else show(unit)
+        if verb == "build":
+            return build(argv[0], argv[1] if len(argv) > 1 else os.path.splitext(argv[0])[0])
         if verb == "needs":
             return needs(argv[0], "--json" in chosen)
         if verb == "check":

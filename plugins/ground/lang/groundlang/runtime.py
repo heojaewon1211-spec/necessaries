@@ -460,9 +460,10 @@ def give_rule(rule, direct, fields):
 
 def explain(exc, lines):
     """Any exception from compiled code as a Problem at its Ground line."""
-    tb, spot = exc.__traceback__, None
+    tb, spot, outer = exc.__traceback__, None, {}
     while tb:
         if tb.tb_frame.f_code.co_filename == FILE and not tb.tb_frame.f_code.co_name.startswith("rule"):
+            outer = {**outer, **spot.tb_frame.f_locals} if spot and tb.tb_frame.f_code.co_name[0] == "<" else {}  # a part of the same function
             spot = tb
         tb = tb.tb_next
     if isinstance(exc, LOST):
@@ -481,5 +482,5 @@ def explain(exc, lines):
     if spot:
         p.file, p.line = lines[spot.tb_lineno - 1]
         if p.values is None:
-            p.values = {k[2:]: v for k, v in spot.tb_frame.f_locals.items() if k.startswith("v_")}
+            p.values = {k[2:]: v for k, v in {**outer, **spot.tb_frame.f_locals}.items() if k.startswith("v_")}
     return p
